@@ -1,9 +1,11 @@
 import dataclasses
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 import platformdirs
 import pydantic
@@ -11,6 +13,7 @@ import yaml
 
 from cluv.remote import Remote
 from cluv.sbatch_args import SbatchArgs
+from cluv.slurm import AccountFairshare, PartitionCap, ReservationInfo, StorageStats
 from cluv.utils import find_pyproject
 
 logger = logging.getLogger(__name__)
@@ -64,6 +67,9 @@ class ProjectStateOnCluster:
     """Max mtime seen among this cluster's `results_path` run dirs, as of the last
     successful `fetch_results` call. Used by `cluv clean` to distinguish runs the
     user pruned locally from runs that were never fetched."""
+    staged_data_bytes: int | None = None
+    staged_data_path: str | None = None
+    last_used_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -86,14 +92,129 @@ class CachedGpuTypes:
 
 
 @dataclass(frozen=True)
+class CachedClusterIntel:
+    """Light, user-visible cluster intel prefetched on `login`/`status`/`submit`."""
+
+    fetched_at: datetime
+    online: bool = True
+    fairshare: dict[str, AccountFairshare] = dataclasses.field(default_factory=dict)
+    usable_gpus: dict[str, int] = dataclasses.field(default_factory=dict)
+    total_gpus: dict[str, int] = dataclasses.field(default_factory=dict)
+    storage: StorageStats = dataclasses.field(
+        default_factory=lambda: StorageStats(0.0, 0.0, 0.0, 0.0)
+    )
+    own_job_states: dict[str, int] = dataclasses.field(default_factory=dict)
+    partition_caps: list[PartitionCap] = dataclasses.field(default_factory=list)
+    reservations: list[ReservationInfo] = dataclasses.field(default_factory=list)
+    motd_banner: str = ""
+
+
+@dataclass(frozen=True)
+class ClusterOutcome:
+    """Passively observed actual wait time for one of our own submitted jobs."""
+
+    cluster: str
+    job_id: int
+    submitted_at: datetime
+    wait_sec: float
+    est_wait_sec: float | None = None
+    account_class: str = "other"
+    gpus: int = 0
+
+
+@dataclass(frozen=True)
+class RemoteStagingRecord:
+    """Crash-safe ledger entry tracking staged data & remote results for one remote job."""
+
+    cluster: str
+    job_id: int
+    remote_data_path: str | None
+    remote_results_path: str
+    staged_bytes: int
+    submitted_at: datetime
+    state: Literal["active", "fetched", "cleaned"] = "active"
+
+
+@dataclass(frozen=True)
 class CacheContent:
     project_states: dict[str, ProjectStateOnCluster] = dataclasses.field(default_factory=dict)
     disabled_clusters: dict[str, DisabledCluster] = dataclasses.field(default_factory=dict)
     gpu_types: dict[str, CachedGpuTypes] = dataclasses.field(default_factory=dict)
+    cluster_intel: dict[str, CachedClusterIntel] = dataclasses.field(default_factory=dict)
+    cluster_outcomes: list[ClusterOutcome] = dataclasses.field(default_factory=list)
+    staging_ledger: list[RemoteStagingRecord] = dataclasses.field(default_factory=list)
 
 
 GPU_TYPES_CACHE_DURATION = timedelta(days=7)
 """How long the GPU types of a cluster are cached: new GPUs don't show up very often."""
+
+INTEL_CACHE_DURATION = timedelta(minutes=15)
+"""Default TTL for cached cluster intel (fairshare, usable GPUs, quotas, maint)."""
+
+
+def get_cached_cluster_intel(
+    cluster: str, ttl: timedelta = INTEL_CACHE_DURATION
+) -> CachedClusterIntel | None:
+    """Return fresh cached intel for `cluster`, or None if absent or stale."""
+    cached = read_cache().cluster_intel.get(cluster)
+    if cached is None:
+        return None
+    if datetime.now(tz=timezone.utc) - _ensure_utc(cached.fetched_at) > ttl:
+        return None
+    return cached
+
+
+def save_cluster_intel(cluster: str, intel: CachedClusterIntel) -> None:
+    cache = read_cache()
+    cache.cluster_intel[cluster] = intel
+    write_cache(cache)
+
+
+def record_cluster_outcome(outcome: ClusterOutcome) -> None:
+    """Passively store an observed wait outcome (deduplicated by cluster + job_id)."""
+    cache = read_cache()
+    if any(
+        o.cluster == outcome.cluster and o.job_id == outcome.job_id
+        for o in cache.cluster_outcomes
+    ):
+        return
+    cache.cluster_outcomes.append(outcome)
+    # Cap history to most recent 500 outcomes
+    if len(cache.cluster_outcomes) > 500:
+        del cache.cluster_outcomes[:-500]
+    write_cache(cache)
+
+
+def get_cluster_outcomes(cluster: str) -> list[ClusterOutcome]:
+    return [o for o in read_cache().cluster_outcomes if o.cluster == cluster]
+
+
+def add_staging_record(record: RemoteStagingRecord) -> None:
+    cache = read_cache()
+    cache.staging_ledger.append(record)
+    write_cache(cache)
+
+
+def get_staging_records(
+    state: Literal["active", "fetched", "cleaned"] | None = None,
+) -> list[RemoteStagingRecord]:
+    recs = read_cache().staging_ledger
+    if state is None:
+        return list(recs)
+    return [r for r in recs if r.state == state]
+
+
+def update_staging_record_state(
+    cluster: str, job_id: int, new_state: Literal["active", "fetched", "cleaned"]
+) -> None:
+    cache = read_cache()
+    updated = False
+    for i, r in enumerate(cache.staging_ledger):
+        if r.cluster == cluster and r.job_id == job_id:
+            cache.staging_ledger[i] = dataclasses.replace(r, state=new_state)
+            updated = True
+    if updated:
+        write_cache(cache)
 
 
 def get_cached_gpu_types(cluster: str) -> dict[str, float | None] | None:
@@ -233,10 +354,12 @@ def read_cache() -> CacheContent:
 
 
 def write_cache(cache: CacheContent):
-    """Write the cache content to the (local) cache file."""
+    """Write the cache content atomically to the (local) cache file."""
     cache_file = _get_cache_file()
     logger.debug("Writing cache to %s: %s", cache_file, cache)
-    cache_file.write_text(yaml.dump(asdict(cache), indent=2))
+    tmp_file = cache_file.with_suffix(f".yaml.tmp.{os.getpid()}")
+    tmp_file.write_text(yaml.dump(asdict(cache), indent=2))
+    os.replace(tmp_file, cache_file)
 
 
 def _get_cached_jobs_path() -> Path:

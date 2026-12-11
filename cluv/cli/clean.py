@@ -60,6 +60,7 @@ async def clean(
     clusters: list[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
+    remote_data: bool = False,
 ) -> dict[str, list[str]]:
     """Removes run directories from remote clusters that were pruned from the local results dir.
 
@@ -88,6 +89,17 @@ async def clean(
     logger.debug(f"Cleaning on remotes: {[remote.hostname for remote in remotes]}")
 
     cache = read_cache()
+    if remote_data:
+        from cluv.cli.staging import reconcile_staging_ledger
+
+        cluster_map = {r.hostname: r for r in remotes}
+        n_fetched, n_cleaned = await reconcile_staging_ledger(
+            cluster_map, auto_cleanup=True, dry_run=dry_run
+        )
+        console.print(
+            f"[cyan]Remote staging cleanup: fetched {n_fetched} finished run(s), "
+            f"reaped {n_cleaned} stale data dir(s).[/cyan]"
+        )
     results_path_here = Path(os.path.expandvars(config.results_path))
     local_names = (
         {p.name for p in results_path_here.iterdir() if p.is_dir()}

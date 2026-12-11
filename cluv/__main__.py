@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> None:
             logger.error("No standard error.")
         sys.exit(err.returncode)
 
-    if subcommand == "submit" and result is None:
+    if subcommand == "submit" and result is None and not getattr(args, "dry_run", False):
         # `submit` returns None when every submission failed, e.g. in a `first` race (#257).
         sys.exit(1)
 
@@ -194,10 +194,8 @@ def add_submit_args(subparsers: Subparsers):
         metavar="<cluster>",
         help=(
             "The cluster to submit the job on. "
-            "Set at 'first' to submit a job on all clusters, and wait until one of them starts. "
-            "Once one starts, cancel the others. "
-            "This also happens when more than one allocation is configured for the cluster: one "
-            "job is submitted per allocation, and only the first one to start is kept."
+            "Set to 'best' (or 'first') to eliminate unsuitable clusters and submit ONCE to the "
+            "best surviving cluster (zero scancel). Use 'current' for the local cluster."
         ),
     )
     submit_parser.add_argument(
@@ -260,9 +258,45 @@ def add_submit_args(subparsers: Subparsers):
         "--parsable",
         action="store_true",
         help=(
-            "Output only the job ID (or '<cluster>:<job_id>' when cluster is 'first'), "
+            "Output only the job ID (or '<cluster>:<job_id>' when cluster is 'best'/'first'), "
             "for programmatic use."
         ),
+    )
+    submit_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the cluster elimination & ranking table and chosen sbatch command without submitting.",
+    )
+    submit_parser.add_argument(
+        "--test-only",
+        dest="test_only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run bounded `sbatch --test-only` sanity checks on the top surviving clusters (use --no-test-only to skip).",
+    )
+    submit_parser.add_argument(
+        "--advisor",
+        action="store_true",
+        help="Consult optional LLM advisor (configured via CLUV_ADVISOR_URL) to pick & explain the winning cluster.",
+    )
+    submit_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        metavar="<path>",
+        help="Canonical data dir on home_cluster; diff-rsynced to remote winner only if needed.",
+    )
+    submit_parser.add_argument(
+        "--race",
+        action="store_true",
+        help="(Legacy, disabled by default) Race up to --max-race clusters and cancel losers.",
+    )
+    submit_parser.add_argument(
+        "--max-race",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum simultaneous submissions when --race is enabled (default 2, hard max 3).",
     )
     submit_parser.add_argument(
         "sbatch_args",
@@ -368,6 +402,11 @@ def add_clean_args(subparsers: Subparsers):
         action="store_true",
         help="Show what would be deleted, without deleting anything.",
     )
+    clean_parser.add_argument(
+        "--remote-data",
+        action="store_true",
+        help="Also fetch finished remote jobs from the staging ledger and reap stale remote data dirs.",
+    )
     clean_parser.set_defaults(func=clean)
     return clean_parser
 
@@ -375,13 +414,20 @@ def add_clean_args(subparsers: Subparsers):
 def add_login_args(subparsers: Subparsers):
     login_parser = subparsers.add_parser(
         "login",
-        help="Login to the specified clusters.",
+        help="Login to the specified clusters and prefetch light cluster intel.",
         formatter_class=rich_argparse.RichHelpFormatter,
     )
     login_parser.add_argument(
         "clusters",
         nargs="*",
         help="The cluster(s) to login to. Leave empty to login to all clusters.",
+    )
+    login_parser.add_argument(
+        "--intel",
+        dest="prefetch_intel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefetch light cluster intel (fairshare, usable GPUs, topology, maint) after login.",
     )
     login_parser.set_defaults(func=login)
     return login_parser

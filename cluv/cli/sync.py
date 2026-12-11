@@ -170,26 +170,33 @@ def _remotes_to_actually_sync(remotes: list[Remote]) -> list[Remote]:
 
 
 async def get_cluster_to_remote(
-    cluster: Literal["first"] | str | list[str] | None,
+    cluster: Literal["first", "best", "current"] | str | list[str] | None,
 ) -> dict[str, Remote | None]:
     """Resolves cluster name(s) to `Remote`s, logging in to any that aren't already connected.
 
     Always includes the current cluster (mapped to `None`, meaning "run locally") if we're on
-    one. When `cluster` is `"first"` or `None`, returns every cluster we have (or can get) an
-    active connection to, plus the current cluster.
+    one. When `cluster` is `"first"`, `"best"`, or `None`, returns every cluster we have an
+    active connection to, plus the current cluster. `"current"` returns only the current cluster.
     """
     cluster_to_remote: dict[str, Remote | None] = {
         remote.hostname: remote for remote in (await get_active_remotes())
     }
-    if here := current_cluster():
+    here = current_cluster()
+    if here:
         cluster_to_remote[here] = None
-    if cluster == "first" or cluster is None:
+    if cluster == "current":
+        if not here:
+            raise RuntimeError(
+                "cluster='current' was requested, but cluv is not running on a recognized Slurm cluster."
+            )
+        return {here: None}
+    if cluster in ("first", "best") or cluster is None:
         return cluster_to_remote
 
     clusters = [cluster] if isinstance(cluster, str) else cluster
     missing_clusters = [c for c in clusters if c not in cluster_to_remote]
     if missing_clusters:
-        remotes = await login(missing_clusters)
+        remotes = await login(missing_clusters, prefetch_intel=False)
         assert remotes
         for remote in remotes:
             cluster_to_remote[remote.hostname] = remote

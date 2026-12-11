@@ -56,6 +56,20 @@ class PartialClusterConfig:
     cluster_link: str | None = None
     """Link to the documentation of this cluster (how to get access, how to use it, ...)."""
 
+    whole_node_only: bool | None = None
+    """True on clusters that only allocate whole nodes (e.g. Trillium). None uses built-in defaults."""
+
+    offline_compute: bool = True
+    """True when compute nodes lack direct internet (uv sync & staging must happen on login nodes)."""
+
+    home_on_compute: bool | None = None
+    """False on clusters where $HOME is not mounted/writable on compute nodes (e.g. Trillium, Killarney)."""
+
+
+# Built-in defaults for well-known Alliance cluster policies (overridable per cluster in pyproject.toml).
+DEFAULT_WHOLE_NODE_CLUSTERS = frozenset({"trillium", "trillium-gpu"})
+DEFAULT_NO_HOME_ON_COMPUTE_CLUSTERS = frozenset({"trillium", "trillium-gpu", "killarney"})
+
 
 PathType = TypeVar("PathType", Path, PurePosixPath, default=PurePosixPath)
 
@@ -97,6 +111,39 @@ class ClusterConfig(Generic[PathType]):
 
     cluster_link: str | None
     """Link to the documentation of this cluster (how to get access, how to use it, ...)."""
+
+    whole_node_only: bool = False
+    offline_compute: bool = True
+    home_on_compute: bool = True
+
+
+@dataclass(frozen=True)
+class SelectionConfig:
+    """Weights and thresholds for dirty-cluv's elimination-first polite cluster selector."""
+
+    intel_ttl_minutes: int = 15
+    """How long cached cluster intel (fairshare, usable GPUs, quotas, maint) stays fresh."""
+
+    min_levelfs_soft_floor: float = 0.05
+    """Soft-eliminate clusters whose Scaled_LevelFS falls below this floor when better clusters exist."""
+
+    test_only_top_k: int = 3
+    """Maximum number of surviving clusters probed with `sbatch --test-only`."""
+
+    test_only_timeout_seconds: float = 15.0
+    """Per-cluster timeout for `sbatch --test-only` sanity checks."""
+
+    scratch_safety_multiplier: float = 2.0
+    """Require remote free $SCRATCH >= multiplier * data_dir_size + scratch_safety_gib."""
+
+    scratch_safety_gib: float = 5.0
+    """Minimum free $SCRATCH headroom (GiB) required on a target cluster."""
+
+    max_fallbacks: int = 2
+    """How many runner-up clusters to try if sync or sbatch fails on the #1 choice."""
+
+    max_race: int = 2
+    """Default cap on simultaneous submissions when legacy `--race` is explicitly requested."""
 
 
 @dataclass(frozen=True)
@@ -169,6 +216,27 @@ class CluvConfig(BaseModel):
 
     local: LocalConfig = LocalConfig()
 
+    # --- dirty-cluv additions (all optional, backwards-compatible) ---
+    home_cluster: str | None = None
+    """Home cluster where canonical data and results live (auto-detected via current_cluster() if unset)."""
+
+    data_dir: str | None = None
+    """Canonical data directory on `home_cluster` (staged via diff-rsync only when running remotely)."""
+
+    remote_data_path: str | None = None
+    """Remote staging destination for `data_dir` (defaults to `$SCRATCH/cluv-data/<project>`)."""
+
+    setup_via_job: bool = False
+    """Run remote `uv sync` / env setup inside a tiny 1-CPU Slurm job instead of on the login node."""
+
+    cleanup_remote_data_days: int = 7
+    """Days after which fetched remote staged data is flagged/reaped as stale."""
+
+    advisor: bool = False
+    """Enable optional LLM advisor (configured via CLUV_ADVISOR_URL) by default on `submit`."""
+
+    selection: SelectionConfig = SelectionConfig()
+
     @property
     def clusters_names(self) -> list[str]:
         return list(self.clusters.keys())
@@ -206,6 +274,17 @@ class CluvConfig(BaseModel):
         if isinstance(sbatch_args_list, dict):
             sbatch_args_list = [sbatch_args_list]
 
+        whole_node_only = (
+            cluster_config.whole_node_only
+            if cluster_config.whole_node_only is not None
+            else (cluster.lower() in DEFAULT_WHOLE_NODE_CLUSTERS)
+        )
+        home_on_compute = (
+            cluster_config.home_on_compute
+            if cluster_config.home_on_compute is not None
+            else (cluster.lower() not in DEFAULT_NO_HOME_ON_COMPUTE_CLUSTERS)
+        )
+
         return ClusterConfig(
             env=self.env | cluster_config.env,
             sbatch_args=[self.sbatch_args | sbatch_args for sbatch_args in sbatch_args_list]
@@ -215,6 +294,9 @@ class CluvConfig(BaseModel):
             job_script_path=PurePosixPath(job_script_path) if job_script_path else None,
             project_dir=PurePosixPath(project_dir) if project_dir else None,
             cluster_link=cluster_config.cluster_link,
+            whole_node_only=whole_node_only,
+            offline_compute=cluster_config.offline_compute,
+            home_on_compute=home_on_compute,
         )
 
 

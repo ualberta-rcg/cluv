@@ -400,3 +400,348 @@ def parse_diskusage_report(output: str) -> StorageStats:
         scratch_used=scratch_used,
         scratch_quota=scratch_quota,
     )
+
+
+# ---------------------------------------------------------------------------
+# dirty-cluv pure parsers: sshare2 / sshare, usable GPUs, topology, maint, --test-only
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AccountFairshare:
+    """Fairshare standing for one Slurm account (from `sshare2` or `sshare -l`)."""
+
+    account: str
+    raw_shares: int
+    percent_use: float | None  # None when RawShares <= 1 ("NA" / sleeping)
+    scaled_levelfs: float
+    account_class: str  # 'rrg' | 'aip' | 'rpp' | 'ctb' | 'def' | 'cc-debug' | 'other'
+    sleeping: bool = False
+
+
+@dataclass(frozen=True)
+class PartitionCap:
+    """Hardware & walltime capability of a partition line from `sinfo`."""
+
+    partition: str
+    max_time_sec: float | None  # None = UNLIMITED
+    nodes: int
+    gpu_model: str | None  # normalized base model (lowercase), e.g. 'l40s', 'h100'
+    gpus_per_node: int
+    cpus_per_node: int
+    mem_mb_per_node: int
+
+
+@dataclass(frozen=True)
+class ReservationInfo:
+    """Active or upcoming Slurm reservation from `sinfo -T`."""
+
+    name: str
+    start_utc: datetime | None
+    end_utc: datetime | None
+    state: str
+    nodes: int
+    is_maint: bool
+
+
+@dataclass(frozen=True)
+class TestOnlyResult:
+    """Parsed result of `TZ=UTC sbatch --test-only`."""
+
+    ok: bool
+    est_start_utc: datetime | None = None
+    est_wait_sec: float | None = None
+    routed_partition: str | None = None
+    error: str | None = None
+
+
+def classify_account(account: str) -> str:
+    """Classify an Alliance/HPC account name by prefix."""
+    a = account.strip().lower()
+    if a.startswith("cc-debug"):
+        return "cc-debug"
+    prefix = a.split("-", 1)[0]
+    if prefix in ("rrg", "aip", "rpp", "ctb", "def"):
+        return prefix
+    return "other"
+
+
+def parse_sshare2(output: str) -> dict[str, AccountFairshare]:
+    """Parse `sshare2 -n` (or full `sshare2`) output into account -> AccountFairshare.
+
+    Expected columns:
+        Account   RawShares   RecentUsage   PercentUse   Scaled_LevelFS
+    """
+    result: dict[str, AccountFairshare] = {}
+    for line in output.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("Account", "-", "=", "EN:", "FR:", "http")):
+            continue
+        parts = s.split()
+        if len(parts) < 5:
+            continue
+        acct, raw_s, _recent_s, pct_s, lfs_s = parts[:5]
+        try:
+            raw_shares = int(float(raw_s))
+            scaled_lfs = float(lfs_s)
+        except ValueError:
+            continue
+        pct_use: float | None = None
+        if pct_s.upper() != "NA":
+            try:
+                pct_use = float(pct_s.rstrip("%"))
+            except ValueError:
+                pct_use = None
+        result[acct] = AccountFairshare(
+            account=acct,
+            raw_shares=raw_shares,
+            percent_use=pct_use,
+            scaled_levelfs=min(scaled_lfs, 1e4) if scaled_lfs == scaled_lfs else 0.0,
+            account_class=classify_account(acct),
+            sleeping=(raw_shares <= 1),
+        )
+    return result
+
+
+def parse_sshare_fallback(output: str) -> dict[str, AccountFairshare]:
+    """Parse `sshare -l --parsable2 --noheader -o Account,User,RawShares,NormShares,RawUsage,NormUsage,LevelFS`.
+
+    Keeps ONLY account-level rows (`User == ""`) and ignores `root`.
+    """
+    result: dict[str, AccountFairshare] = {}
+    for line in output.splitlines():
+        parts = line.split("|")
+        if len(parts) < 7:
+            continue
+        acct = parts[0].strip()
+        user = parts[1].strip()
+        if not acct or acct == "root" or user != "":
+            continue
+        try:
+            raw_shares = int(float(parts[2].strip() or "0"))
+        except ValueError:
+            raw_shares = 0
+        try:
+            norm_shares = float(parts[3].strip() or "0")
+            norm_usage = float(parts[5].strip() or "0")
+        except ValueError:
+            norm_shares = norm_usage = 0.0
+        lfs_raw = parts[6].strip().lower()
+        if lfs_raw == "inf":
+            lfs = 1e4
+        else:
+            try:
+                lfs = min(float(lfs_raw), 1e4) if lfs_raw else 0.0
+            except ValueError:
+                lfs = 0.0
+        pct = (norm_usage / norm_shares * 100.0) if norm_shares > 0 else None
+        result[acct] = AccountFairshare(
+            account=acct,
+            raw_shares=raw_shares,
+            percent_use=pct,
+            scaled_levelfs=lfs,
+            account_class=classify_account(acct),
+            sleeping=(raw_shares <= 1),
+        )
+    return result
+
+
+def parse_usable_gpus(text: str) -> dict[str, int]:
+    """Parse usable GPUs from either a MOTD cluster file (`gpu_usable=N`) or `scontrol -o show nodes`.
+
+    Uses the vulcan-status heuristic on `scontrol -o show nodes`: a free GPU is
+    only usable if its node also has the GPU-proportional share of free CPU and RAM.
+    Returns mapping of lowercase base GPU model (or `'gpu'` for MOTD totals) -> usable count.
+    """
+    if not text or not text.strip():
+        return {}
+    if "gpu_usable=" in text:
+        for line in text.splitlines():
+            if line.strip().startswith("gpu_usable="):
+                try:
+                    return {"gpu": max(int(float(line.split("=", 1)[1].strip())), 0)}
+                except ValueError:
+                    return {}
+
+    usable_by_model: dict[str, int] = defaultdict(int)
+    for line in text.splitlines():
+        if "CfgTRES=" not in line:
+            continue
+        m_state = re.search(r"\bState=(\S+)", line)
+        if m_state and any(
+            bad in m_state.group(1).upper() for bad in ("DOWN", "DRAIN", "FAIL", "MAINT", "UNK")
+        ):
+            continue
+        cfg_gpus = alloc_gpus = cfg_cpus = alloc_cpus = real_mem = alloc_mem = 0.0
+        gpu_model = "gpu"
+        for tok in line.split():
+            if tok.startswith("CfgTRES="):
+                m_g = re.search(r"gres/gpu:([^=,]+)=(\d+)", tok)
+                if m_g:
+                    gpu_model = gpu_base_model(m_g.group(1))
+                    cfg_gpus = float(m_g.group(2))
+                else:
+                    m_g2 = re.search(r"gres/gpu=(\d+)", tok)
+                    if m_g2:
+                        cfg_gpus = float(m_g2.group(1))
+                m_c = re.search(r"cpu=(\d+)", tok)
+                if m_c:
+                    cfg_cpus = float(m_c.group(1))
+            elif tok.startswith("AllocTRES="):
+                m_g = re.search(r"gres/gpu=(\d+)", tok)
+                if m_g:
+                    alloc_gpus = float(m_g.group(1))
+                else:
+                    m_g2 = re.search(r"gres/gpu:[^=,]+=(\d+)", tok)
+                    if m_g2:
+                        alloc_gpus = float(m_g2.group(1))
+                m_c = re.search(r"cpu=(\d+)", tok)
+                if m_c:
+                    alloc_cpus = float(m_c.group(1))
+            elif tok.startswith("RealMemory="):
+                try:
+                    real_mem = float(tok.split("=", 1)[1])
+                except ValueError:
+                    pass
+            elif tok.startswith("AllocMem="):
+                try:
+                    alloc_mem = float(tok.split("=", 1)[1])
+                except ValueError:
+                    pass
+        if cfg_gpus <= 0:
+            continue
+        cpu_per = cfg_cpus / cfg_gpus
+        mem_per = real_mem / cfg_gpus if real_mem > 0 else 0.0
+        free = int(cfg_gpus - alloc_gpus)
+        by_cpu = int((cfg_cpus - alloc_cpus) / cpu_per) if cpu_per > 0 else free
+        by_mem = int((real_mem - alloc_mem) / mem_per) if mem_per > 0 else free
+        u = max(min(free, by_cpu, by_mem), 0)
+        usable_by_model[gpu_model] += u
+    return dict(usable_by_model)
+
+
+def parse_partition_topology(output: str) -> list[PartitionCap]:
+    """Parse `sinfo -h -o "%P|%l|%D|%G|%c|%m"` into PartitionCap entries."""
+    caps: list[PartitionCap] = []
+    for line in output.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 4:
+            continue
+        pname = parts[0].rstrip("*")
+        tl_raw = parts[1]
+        max_time_sec: float | None
+        if tl_raw.lower() in ("infinite", "unlimited"):
+            max_time_sec = None
+        else:
+            try:
+                max_time_sec = parse_slurm_time(tl_raw).total_seconds()
+            except ValueError:
+                max_time_sec = None
+        try:
+            nodes = int(parts[2])
+        except ValueError:
+            nodes = 0
+        gres_raw = parts[3]
+        gpu_model: str | None = None
+        gpus_per_node = 0
+        m_g = GRES_RE.search(gres_raw)
+        if m_g:
+            gpu_model = gpu_base_model(m_g.group(1))
+            gpus_per_node = int(m_g.group(2))
+        cpus_per_node = 0
+        mem_mb_per_node = 0
+        if len(parts) >= 5:
+            m_c = re.match(r"(\d+)", parts[4])
+            if m_c:
+                cpus_per_node = int(m_c.group(1))
+        if len(parts) >= 6:
+            m_m = re.match(r"(\d+)", parts[5])
+            if m_m:
+                mem_mb_per_node = int(m_m.group(1))
+        caps.append(
+            PartitionCap(
+                partition=pname,
+                max_time_sec=max_time_sec,
+                nodes=nodes,
+                gpu_model=gpu_model,
+                gpus_per_node=gpus_per_node,
+                cpus_per_node=cpus_per_node,
+                mem_mb_per_node=mem_mb_per_node,
+            )
+        )
+    return caps
+
+
+def parse_reservations(output: str) -> list[ReservationInfo]:
+    """Parse `sinfo -T -h -o "%n|%S|%E|%T|%D|%N"` into ReservationInfo records."""
+    resv: list[ReservationInfo] = []
+    for line in output.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 5:
+            continue
+        name, start_s, end_s, state, nodes_s = parts[:5]
+        if not name or name.lower() == "reservation":
+            continue
+        start_utc: datetime | None = None
+        end_utc: datetime | None = None
+        for s_val, is_end in ((start_s, False), (end_s, True)):
+            if s_val and s_val not in ("Unknown", "N/A", "None"):
+                try:
+                    dt = parse_timestamp(s_val)
+                    if is_end:
+                        end_utc = dt
+                    else:
+                        start_utc = dt
+                except ValueError:
+                    pass
+        try:
+            nodes = int(nodes_s)
+        except ValueError:
+            nodes = 0
+        is_maint = ("maint" in name.lower()) or ("MAINT" in state.upper())
+        resv.append(
+            ReservationInfo(
+                name=name,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                state=state,
+                nodes=nodes,
+                is_maint=is_maint,
+            )
+        )
+    return resv
+
+
+_TEST_ONLY_START_RE = re.compile(r"start at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
+_TEST_ONLY_PART_RE = re.compile(r"(?:in partition|being changed to)\s+([\w-]+)")
+
+
+def parse_test_only_output(
+    output: str, returncode: int, now_utc: datetime | None = None
+) -> TestOnlyResult:
+    """Parse combined stdout+stderr of `TZ=UTC sbatch --test-only`."""
+    now = now_utc or datetime.now(tz=timezone.utc)
+    m_part = _TEST_ONLY_PART_RE.search(output)
+    routed = m_part.group(1) if m_part else None
+
+    if returncode != 0:
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        err_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+        err = next(
+            (ln for ln in err_lines if "error" in ln.lower()),
+            err_lines[-1] if err_lines else "sbatch --test-only failed",
+        )
+        return TestOnlyResult(ok=False, routed_partition=routed, error=err)
+
+    m_start = _TEST_ONLY_START_RE.search(output)
+    if not m_start:
+        return TestOnlyResult(ok=True, routed_partition=routed)
+
+    est_dt = parse_timestamp(m_start.group(1))
+    wait_sec = max((est_dt - now).total_seconds(), 0.0)
+    return TestOnlyResult(
+        ok=True,
+        est_start_utc=est_dt,
+        est_wait_sec=wait_sec,
+        routed_partition=routed,
+    )

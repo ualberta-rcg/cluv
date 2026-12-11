@@ -13,7 +13,15 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from cluv.cache import Job, get_disabled_clusters, load_jobs
+from cluv.cache import (
+    ClusterOutcome,
+    Job,
+    get_cached_cluster_intel,
+    get_disabled_clusters,
+    load_jobs,
+    read_cache,
+    record_cluster_outcome,
+)
 from cluv.cli.disable import DisabledCluster, format_remaining
 from cluv.cli.login import get_remote_without_2fa_prompt
 from cluv.config import get_cluv_config
@@ -194,6 +202,20 @@ async def _fetch_live_job_info(
             else:
                 start_dt = parse_timestamp(start).replace(tzinfo=timezone.utc)
                 waited = start_dt - submit_dt
+                # Passively record real observed wait for our own job (zero extra queries!)
+                if waited.total_seconds() >= 0:
+                    try:
+                        base_id = int(job_id_str.strip().split("_", 1)[0])
+                        record_cluster_outcome(
+                            ClusterOutcome(
+                                cluster=cluster,
+                                job_id=base_id,
+                                submitted_at=submit_dt,
+                                wait_sec=waited.total_seconds(),
+                            )
+                        )
+                    except Exception:
+                        pass
         except (ValueError, OverflowError):
             pass
 
@@ -407,10 +429,12 @@ def _build_cluster_table(
 
     table.add_column("Cluster", style="bold")
     table.add_column("Available GPUs (by type)", justify="left")
+    table.add_column("FairShare (LevelFS)", justify="left")
     table.add_column("My jobs", justify="left")
     table.add_column("Storage used", justify="left")
 
     max_gpu_name_width = max((len(model) for c in data for model in c.gpu_stats), default=0)
+    cache_snap = read_cache()
 
     for c in data:
         status = Text("● ", style="bold green") if c.online else Text("⚠ ", style="bold red")
@@ -427,6 +451,29 @@ def _build_cluster_table(
         elif c.timed_out:
             cluster_status += Text("No answer")
 
+        intel = get_cached_cluster_intel(c.name, ttl=timedelta(hours=24))
+        fs_cell = Text("-", style="dim")
+        if intel and intel.fairshare:
+            lines = []
+            for acct, info in sorted(
+                intel.fairshare.items(),
+                key=lambda kv: (kv[1].sleeping, -kv[1].scaled_levelfs),
+            )[:3]:
+                if info.sleeping:
+                    lines.append(Text(f"{acct}: sleeping", style="dim red"))
+                else:
+                    pct = f" ({info.percent_use:.0f}%)" if info.percent_use is not None else ""
+                    style = "green" if info.scaled_levelfs >= 1.0 else "yellow"
+                    lines.append(Text(f"{acct}: {info.scaled_levelfs:.2f}{pct}", style=style))
+            fs_cell = Text("\n").join(lines) if lines else fs_cell
+        if intel and any(r.is_maint for r in intel.reservations):
+            cluster_status += Text("MAINT resv\n", style="bold yellow")
+
+        gpu_cell = _gpu_bars(c.gpu_stats, max_gpu_name_width) if c.online else Text("-")
+        if c.online and intel and intel.usable_gpus:
+            u_tot = intel.usable_gpus.get("gpu") or sum(intel.usable_gpus.values())
+            gpu_cell = gpu_cell + Text(f"\nusable: {u_tot}", style="cyan")
+
         my_jobs = Text("\n").join(
             Text(state, style="cyan") + Text(f" : {c.job_states.get(state, 0)}")
             for state in ("PENDING", "RUNNING")
@@ -438,12 +485,18 @@ def _build_cluster_table(
         scratch_bar = Text("$SCRATCH  ", style="bold") + _bar(
             c.storage.scratch_used, c.storage.scratch_quota
         )
+        storage_cell = home_bar + "\n" + scratch_bar if c.online else Text("-")
+        ps = cache_snap.project_states.get(c.name)
+        if c.online and ps and ps.staged_data_bytes:
+            gib = ps.staged_data_bytes / (1024**3)
+            storage_cell = storage_cell + Text(f"\nstaged: {gib:.2f} GiB", style="dim cyan")
 
         table.add_row(
             cluster_status,
-            _gpu_bars(c.gpu_stats, max_gpu_name_width) if c.online else "-",
+            gpu_cell,
+            fs_cell if c.online else "-",
             my_jobs if c.online else "-",
-            home_bar + "\n" + scratch_bar if c.online else "-",
+            storage_cell,
         )
 
     return table
@@ -662,6 +715,11 @@ async def status(table: Literal["clusters", "jobs", "all"], all_jobs: bool) -> N
 
         console.print(_build_cluster_table(clusters_status, disabled_clusters))
         console.print(_build_cluster_table_legend())
+        from cluv.cli.staging import format_disconnected_ledger_reminders
+
+        online_set = {c.name for c in clusters_status if c.online}
+        for reminder in format_disconnected_ledger_reminders(online_set):
+            console.print(f"[yellow]{reminder}[/yellow]")
         console.print()
 
     if table in ("jobs", "all"):

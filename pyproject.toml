@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 cluv = "cluv.__main__:main"
+dirty-cluv = "cluv.__main__:main"
 
 [project.optional-dependencies]
 hydra = [

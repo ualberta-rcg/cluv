@@ -154,6 +154,115 @@ def render_job_table(
     return table
 
 
+def _render_decision_table(
+    survivors: list,
+    eliminated: list,
+    chosen_idx: int = 0,
+) -> rich.table.Table:
+    """Render a transparent elimination + ranking table for dirty-cluv."""
+    table = rich.table.Table(
+        title="dirty-cluv Cluster Selection (elimination-first, single-submit)",
+        box=rich.box.ROUNDED,
+        show_lines=False,
+    )
+    table.add_column("Status", style="bold")
+    table.add_column("Cluster", style="bold magenta")
+    table.add_column("Account")
+    table.add_column("LevelFS", justify="right")
+    table.add_column("Usable GPUs", justify="right")
+    table.add_column("--test-only", justify="right")
+    table.add_column("Score", justify="right")
+    has_advisor = any(cs.advisor_score is not None for cs in survivors)
+    if has_advisor:
+        table.add_column("Advisor", justify="right")
+    table.add_column("Notes / Elimination Reason")
+
+    for i, cs in enumerate(survivors):
+        tag = "[bold green]★ WINNER[/bold green]" if i == chosen_idx else f"[cyan]#{i + 1}[/cyan]"
+        acct = cs.fairshare.account if cs.fairshare else (cs.request.account or "-")
+        lfs = f"{cs.fairshare.scaled_levelfs:.2f}" if cs.fairshare else "-"
+        ug = str(cs.usable_gpus) if cs.request.gpu_count > 0 else "-"
+        to_str = (
+            f"~{cs.test_only.est_wait_sec / 3600:.1f}h"
+            if (cs.test_only and cs.test_only.est_wait_sec is not None)
+            else ("ok" if (cs.test_only and cs.test_only.ok) else "-")
+        )
+        notes = cs.advisor_reason or ", ".join(cs.reasons[:3])
+        row = [tag, cs.submission.cluster, acct, lfs, ug, to_str, f"{cs.score:+.2f}"]
+        if has_advisor:
+            row.append(f"{cs.advisor_score:.1f}/10" if cs.advisor_score is not None else "-")
+        row.append(notes)
+        table.add_row(*row)
+
+    for cs in eliminated:
+        acct = cs.fairshare.account if cs.fairshare else (cs.request.account or "-")
+        row = [
+            "[red]✗ SKIP[/red]",
+            cs.submission.cluster,
+            acct,
+            "-",
+            "-",
+            "-",
+            "-",
+        ]
+        if has_advisor:
+            row.append("-")
+        row.append(f"[red]{cs.eliminated_reason}[/red]")
+        table.add_row(*row)
+    return table
+
+
+def _check_anti_churn(git_commit: str, job_script: Path) -> None:
+    """Warn if the exact same commit+script has been submitted >= 3 times in 30 minutes."""
+    from cluv.cache import load_jobs
+
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    recent = 0
+    for j in load_jobs():
+        sub_at = j.submitted_at
+        if sub_at.tzinfo is None:
+            sub_at = sub_at.replace(tzinfo=datetime.timezone.utc)
+        if (now - sub_at).total_seconds() <= 1800 and j.git_commit == git_commit and j.job_script == job_script:
+            recent += 1
+    if recent >= 3:
+        console.print(
+            f"[bold yellow]Warning:[/bold yellow] {recent} submissions of the same commit "
+            f"({git_commit[:7]}) and script ({job_script}) in the last 30 min. "
+            "Avoid repeated submit/scancel churn.",
+        )
+
+
+def _with_comment_and_data_env(
+    submission: Submission,
+    *,
+    comment_tag: str,
+    data_dir_resolved: str | None = None,
+) -> Submission:
+    """Rebuild `sbatch_command` stamping audit `--comment` and optional `CLUV_DATA_DIR`."""
+    new_args = dict(submission.sbatch_args)
+    existing_comment = str(new_args.get("comment", "")).strip()
+    new_args["comment"] = f"{existing_comment};{comment_tag}" if existing_comment else comment_tag
+
+    cluster_cfg = get_cluv_config().get_cluster_config(submission.cluster)
+    env_vars = get_job_env_vars(submission.cluster, submission.git_commit, cluster_cfg)
+    if data_dir_resolved:
+        env_vars["CLUV_DATA_DIR"] = data_dir_resolved
+
+    cluster_script = get_cluster_job_script_path(
+        submission.cluster,
+        local_job_script_path=submission.job_script,
+        cluster_config=cluster_cfg,
+    )
+    new_cmd = get_sbatch_command(
+        job_script=cluster_script,
+        sbatch_args=new_args,
+        program_args=submission.program_args,
+        env_vars=env_vars,
+        project_dir_on_cluster=cluster_cfg.project_dir,
+    )
+    return dataclasses.replace(submission, sbatch_args=new_args, sbatch_command=new_cmd)
+
+
 async def submit(
     cluster: str,
     job_script: Path | None,
@@ -166,24 +275,31 @@ async def submit(
     sync_datasets: bool = True,
     fetch_results: bool = True,
     parsable: bool = False,
+    dry_run: bool = False,
+    test_only: bool = True,
+    advisor: bool = False,
+    data_dir: Path | None = None,
+    race: bool = False,
+    max_race: int | None = None,
 ) -> Job | None:
-    """Submit a job to the given cluster (or all clusters if `cluster=="first"`),
-    and return the Job object if successful.
+    """Submit a job politely to the best single cluster (default), or bounded `--race` if opted in.
 
-    When `vram` is set, one job is submitted per GPU type of each cluster that has at least
-    that much VRAM (including MIG slices), racing them the same way as multiple allocations.
+    In default polite mode (`race=False`, zero `scancel`):
+      1. Eliminates offline, maintenance-overlapping, hardware/walltime-incompatible,
+         sleeping-account, or low-$SCRATCH clusters.
+      2. Picks ONE best `(cluster, allocation, gpu_type)` using `sshare2` fairshare,
+         usable GPUs, home-cluster data locality, and optional top-K `--test-only` +
+         optional Aleph `--advisor`.
+      3. Syncs code and diff-rsyncs `data_dir` ONLY to the single winner, stamps
+         `--comment`, and submits ONCE (falling back cleanly to #2 on sync/sbatch error).
 
-    If `parsable` is True, print only the job ID (or '<cluster>:<job_id>' when `cluster`
-    is 'first') to stdout, for programmatic use, instead of the usual human-readable summary.
-    Everything else (logs, the live jobs table, command outputs) is silenced, as with `--quiet`.
-
-    Returns None if the submission failed.
+    Legacy multi-cluster racing is DISABLED by default and requires explicit `--race`
+    (capped at `max_race`, hard max 3).
     """
-    # `--parsable` promises that stdout carries nothing but the job id. `--quiet` already suppresses
-    # everything the submission writes through the shared console (and the raw command outputs in
-    # `cluv.remote.run`, which check `console.quiet` too), so it is all this needs to do.
     if parsable:
         console.quiet = True
+
+    config = get_cluv_config()
     submit_command = build_submit_command(
         cluster=cluster, job_script=job_script, sbatch_args=sbatch_args, program_args=program_args
     )
@@ -193,8 +309,6 @@ async def submit(
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     log_dir = get_submission_log_dir()
 
-    # Dict from cluster_name to *potential* job submissions.
-    # They get actually converted into `Jobs` later when we actually sbatch them.
     _cluster_to_submissions = await gather_dict(
         {
             cluster_name: get_submissions(
@@ -210,6 +324,211 @@ async def submit(
             for cluster_name, remote in cluster_to_remote.items()
         }
     )
+
+    # Resolve optional home-cluster data_dir
+    from cluv.cli.staging import (
+        dir_size_bytes,
+        format_disconnected_ledger_reminders,
+        reconcile_staging_ledger,
+        record_remote_job_staging,
+        resolve_home_cluster,
+        stage_data_dir_to_winner,
+    )
+
+    eff_data_dir: Path | None = data_dir
+    if eff_data_dir is None and config.data_dir:
+        eff_data_dir = Path(os.path.expandvars(config.data_dir))
+    data_gib = dir_size_bytes(eff_data_dir) / (1024**3) if eff_data_dir and eff_data_dir.exists() else 0.0
+    home_cluster = resolve_home_cluster(config)
+
+    # Best-effort crash-safe reconciliation of connected clusters + reminders for disconnected ones
+    if not dry_run and not _skip_sync:
+        try:
+            await reconcile_staging_ledger(cluster_to_remote, auto_cleanup=False)
+        except Exception as exc:
+            logger.debug("Staging ledger reconciliation skipped: %s", exc)
+    for reminder in format_disconnected_ledger_reminders(set(cluster_to_remote)):
+        console.print(f"[yellow]{reminder}[/yellow]")
+
+    # ------------------------------------------------------------------
+    # Polite Single-Submit Path (DEFAULT: race=False, ZERO scancel)
+    # ------------------------------------------------------------------
+    if not race:
+        from cluv.cli.advisor import consult_advisor
+        from cluv.cli.intel import fetch_all_cluster_intel
+        from cluv.cli.selector import evaluate_and_rank, probe_top_k_test_only
+
+        total_candidates = sum(len(v) for v in _cluster_to_submissions.values())
+        sel_cfg = config.selection
+
+        # Fetch light intel (cached 15 min) whenever selecting across candidates or dry-running
+        need_selection = total_candidates > 1 or cluster in ("first", "best") or dry_run or advisor
+        if need_selection:
+            intel_map = await fetch_all_cluster_intel(
+                cluster_to_remote,
+                ttl=datetime.timedelta(minutes=sel_cfg.intel_ttl_minutes),
+            )
+            survivors, eliminated = evaluate_and_rank(
+                _cluster_to_submissions,
+                intel_map,
+                home_cluster=home_cluster,
+                data_dir_gib=data_gib,
+                config=sel_cfg,
+                cluv_config=config,
+            )
+            if survivors and test_only:
+                survivors, rejected = await probe_top_k_test_only(
+                    survivors,
+                    top_k=sel_cfg.test_only_top_k,
+                    timeout=sel_cfg.test_only_timeout_seconds,
+                )
+                eliminated.extend(rejected)
+
+            chosen_idx = 0
+            if survivors and (advisor or config.advisor):
+                decision = await consult_advisor(survivors, eliminated, data_dir_gib=data_gib)
+                if decision is not None:
+                    chosen_idx = decision.chosen_index
+                    for idx, cs in enumerate(survivors):
+                        sc = decision.score_for(idx)
+                        if sc is not None:
+                            cs.advisor_score = sc.score
+                            cs.advisor_reason = sc.reason
+                    console.print(
+                        f"[bold cyan]Advisor choice:[/bold cyan] {survivors[chosen_idx].submission.cluster} — {decision.summary}"
+                    )
+                    if decision.tip:
+                        console.print(f"[yellow]Advisor tip:[/yellow] {decision.tip}")
+
+            console.print(_render_decision_table(survivors, eliminated, chosen_idx=chosen_idx))
+
+            if not survivors:
+                console.print("[red]All candidate clusters were eliminated; nothing submitted.[/red]")
+                return None
+
+            # Reorder so advisor's pick is #0, followed by deterministic fallbacks
+            if chosen_idx != 0:
+                picked = survivors.pop(chosen_idx)
+                survivors.insert(0, picked)
+        else:
+            # Single explicit cluster + single allocation: wrap directly without extra overhead
+            from cluv.cli.selector import CandidateScore, extract_request_summary
+
+            only_sub = next(s for subs in _cluster_to_submissions.values() for s in subs)
+            survivors = [
+                CandidateScore(
+                    submission=only_sub,
+                    request=extract_request_summary(only_sub),
+                    is_home_cluster=(home_cluster == only_sub.cluster),
+                )
+            ]
+            eliminated = []
+
+        if dry_run:
+            win_sub = survivors[0].submission
+            console.print(
+                f"[bold green][dry-run][/bold green] Would submit to [bold]{win_sub.cluster}[/bold]:\n"
+                f"  {win_sub.sbatch_command}"
+            )
+            return None
+
+        _check_anti_churn(git_commit, survivors[0].submission.job_script)
+
+        # Try #1, with automatic fallback to runner-ups on sync or sbatch failure (0 scancel!)
+        max_attempts = min(len(survivors), 1 + sel_cfg.max_fallbacks)
+        for attempt_idx in range(max_attempts):
+            cs = survivors[attempt_idx]
+            sub = cs.submission
+            log_path = log_dir / f"{timestamp}_{sub.cluster}_{attempt_idx}.txt"
+            log_path.write_text(
+                f"cluster: {sub.cluster}\ncommand: {sub.sbatch_command}\n\n--- sync ---\n"
+            )
+            try:
+                if not _skip_sync:
+                    with logging_commands_to((log_path,)):
+                        await sync_common_part(
+                            {sub.cluster: sub.remote}, sync_datasets=sync_datasets
+                        )
+                        await sync_per_cluster_part(
+                            sub.remote,
+                            sync_datasets=sync_datasets,
+                            sync_results=fetch_results,
+                        )
+
+                staged_path: str | None = None
+                staged_bytes = 0
+                if eff_data_dir is not None and eff_data_dir.exists():
+                    staged_path, staged_bytes = await stage_data_dir_to_winner(
+                        eff_data_dir, sub.cluster, sub.remote, config
+                    )
+
+                lfs_tag = f"{cs.fairshare.scaled_levelfs:.2f}" if cs.fairshare else "na"
+                est_tag = (
+                    f"{int(cs.test_only.est_wait_sec)}s"
+                    if (cs.test_only and cs.test_only.est_wait_sec is not None)
+                    else "na"
+                )
+                comment_tag = f"dirty-cluv:score={cs.score:.2f},lfs={lfs_tag},est={est_tag}"
+                final_sub = _with_comment_and_data_env(
+                    sub, comment_tag=comment_tag, data_dir_resolved=staged_path
+                )
+
+                job = await submit_job(final_sub, log_path)
+
+                # Record remote staging ledger entry if submitted remotely
+                if sub.remote is not None:
+                    cluster_cfg = config.get_cluster_config(sub.cluster)
+                    res_path = str(cluster_cfg.results_path)
+                    await record_remote_job_staging(
+                        cluster=sub.cluster,
+                        job_id=job.job_id,
+                        remote_data_path=staged_path,
+                        remote_results_path=res_path,
+                        staged_bytes=staged_bytes,
+                    )
+
+                if parsable:
+                    print(
+                        f"{job.cluster}:{job.job_id}"
+                        if cluster in ("first", "best")
+                        else job.job_id
+                    )
+                else:
+                    console.print(
+                        f"Successfully submitted job {job.job_id} on cluster {job.cluster} (0 jobs cancelled).\n"
+                        f"Use `ssh {job.cluster} \"bash --login -c 'sacct -j {job.job_id}'\"` to view its"
+                        f" status, and `dirty-cluv sync {job.cluster}` to fetch results once complete.",
+                        style="green",
+                    )
+                save_job(job)
+                return job
+            except Exception as exc:
+                logger.warning("Attempt %d/%d failed on %s: %s", attempt_idx + 1, max_attempts, sub.cluster, exc)
+                console.print(
+                    f"[yellow]Failed on {sub.cluster} ({exc}); trying next candidate...[/yellow]"
+                )
+
+        console.log("All candidate submissions failed! Exiting.")
+        return None
+
+    # ------------------------------------------------------------------
+    # Legacy Race Path (OPT-IN ONLY via --race, hard-capped at max 3!)
+    # ------------------------------------------------------------------
+    race_cap = min(max(max_race or config.selection.max_race, 1), 3)
+    console.print(
+        f"[bold yellow]Warning:[/bold yellow] Legacy `--race` mode enabled (capped at {race_cap} "
+        "simultaneous submissions). Prefer default polite single-submit to avoid scancel churn.",
+    )
+    # Trim candidate dict to at most `race_cap` clusters (1 submission per cluster)
+    trimmed: dict[str, list[Submission]] = {}
+    for c_name, subs in _cluster_to_submissions.items():
+        if not subs:
+            continue
+        trimmed[c_name] = subs[:1]
+        if len(trimmed) >= race_cap:
+            break
+    cluster_to_remote = {c: cluster_to_remote[c] for c in trimmed}
+    _cluster_to_submissions = trimmed
 
     # Wrap the submissions in a mutable dataclass where we will modify the `state` and maybe set the `job` fields.
     cluster_to_job_submissions = {
