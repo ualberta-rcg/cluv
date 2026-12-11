@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,7 @@ from cluv.config import (
     SelectionConfig,
 )
 from cluv.remote import Remote, run
+from cluv.sbatch_args import SbatchArgs
 from cluv.slurm import (
     AccountFairshare,
     TestOnlyResult,
@@ -41,6 +43,7 @@ from cluv.slurm import (
     gpu_base_model,
     parse_slurm_time,
     parse_test_only_output,
+    valid_softmig_denominators,
 )
 
 logger = logging.getLogger(__name__)
@@ -558,3 +561,143 @@ async def probe_top_k_test_only(
 
     final_survivors = sorted(kept + rest, key=lambda c: c.score, reverse=True)
     return final_survivors, rejected
+
+
+# ---------------------------------------------------------------------------
+# Alliance-Slurm preflight validator & typed GPU flag resolver
+# ---------------------------------------------------------------------------
+
+_SOFTMIG_REQ_RE = re.compile(r"gpu:([a-z0-9_]+)\.(\d+):(\d+)", re.IGNORECASE)
+
+
+def preflight_check_submission(
+    sub: Submission, intel: CachedClusterIntel | None = None
+) -> list[str]:
+    """Check a submission against Alliance Slurm rules; returns human-readable warnings.
+
+    Checks:
+      1. Job script starts with `#!/bin/bash` (required by Alliance Lua submit plugins).
+      2. No explicit `--partition` / `-p` (Alliance Lua auto-routes by `--time` and resources).
+      3. `--time` and `--mem` explicitly set (defaults are 60 min / very low cgroup mem).
+      4. Soft-MIG dot-notation (`gpu:<type>.<denom>:1`) validity against `shard:` inventory.
+    """
+    warnings: list[str] = []
+    args = sub.sbatch_args
+
+    # 1. Shebang & #SBATCH header scan
+    script_text = ""
+    if sub.job_script.exists():
+        try:
+            script_text = sub.job_script.read_text()
+            first_line = script_text.splitlines()[0].strip() if script_text.splitlines() else ""
+            if not first_line.startswith("#!/bin/bash"):
+                warnings.append(
+                    f"Job script {sub.job_script} does not start with `#!/bin/bash` "
+                    "(some Alliance submit plugins reject scripts without it)."
+                )
+        except OSError:
+            pass
+
+    header_lines = [
+        ln for ln in script_text.splitlines() if ln.strip().startswith("#SBATCH")
+    ]
+    header_joined = "\n".join(header_lines)
+
+    # 2. Explicit --partition / -p warning
+    if any(k in args for k in ("partition", "p")) or re.search(
+        r"#SBATCH\s+(?:--partition\b|-p\b)", header_joined
+    ):
+        warnings.append(
+            "Explicit `--partition`/`-p` detected — Alliance clusters auto-route partitions "
+            "via Lua from `--time` and resources; omit `--partition` to avoid mismatches."
+        )
+
+    # 3. Missing --time / --mem warnings
+    has_time = any(k in args for k in ("time", "t")) or bool(
+        re.search(r"#SBATCH\s+(?:--time\b|-t\b)", header_joined)
+    )
+    if not has_time:
+        warnings.append(
+            "No `--time` set — Alliance clusters default to 60 min and use `--time` to route partitions."
+        )
+
+    has_mem = any(k in args for k in ("mem", "mem-per-cpu", "mem-per-gpu")) or bool(
+        re.search(r"#SBATCH\s+--mem(?:|-per-cpu|-per-gpu)\b", header_joined)
+    )
+    if not has_mem:
+        warnings.append(
+            "No `--mem` set — Alliance clusters enforce a very low cgroup memory default."
+        )
+
+    # 4. Soft-MIG dot-notation check (`--gres=gpu:<type>.<denom>:1`)
+    gres_val = str(args.get("gres", ""))
+    m_sm = _SOFTMIG_REQ_RE.search(gres_val)
+    if m_sm:
+        denom = int(m_sm.group(2))
+        count = int(m_sm.group(3))
+        if denom == 1:
+            warnings.append(
+                f"Soft-MIG denominator `.1` in `{gres_val}` is rejected on Alliance clusters — "
+                "request a whole GPU normally (`--gpus-per-node=<type>:1`)."
+            )
+        if count != 1:
+            warnings.append(
+                f"Soft-MIG count must be 1 (`{gres_val}` requested {count})."
+            )
+        if intel is not None and intel.partition_caps:
+            valid_denoms: set[int] = set()
+            for cap in intel.partition_caps:
+                valid_denoms.update(valid_softmig_denominators(cap.gpus_per_node, cap.shards_per_node))
+            if not valid_denoms:
+                warnings.append(
+                    f"Cluster {sub.cluster} advertises no `shard:` GRES; Soft-MIG `{gres_val}` may be rejected."
+                )
+            elif denom not in valid_denoms:
+                warnings.append(
+                    f"Soft-MIG denominator `.{denom}` not in {sub.cluster}'s valid set {sorted(valid_denoms)}."
+                )
+
+    return warnings
+
+
+def resolve_bare_gpu_flag(
+    sbatch_args: SbatchArgs, intel: CachedClusterIntel | None
+) -> SbatchArgs:
+    """Upgrade bare GPU counts (`gpus=1`, `gpus-per-node=1`, `gres=gpu:1`) to typed `--gpus-per-node=<type>:N`.
+
+    Alliance docs prefer `--gpus-per-node=<type>:N` and several clusters reject bare
+    `gpu:N`. Already-typed GPU or MIG/Soft-MIG requests are left untouched.
+    """
+    if intel is None:
+        return dict(sbatch_args)
+
+    # Discover primary GPU model on the winning cluster
+    models: list[str] = []
+    for cap in intel.partition_caps:
+        if cap.gpu_model and cap.gpu_model not in models:
+            models.append(cap.gpu_model)
+    if not models:
+        models = [k for k in intel.total_gpus if k != "gpu"]
+    if len(models) != 1:
+        # Ambiguous multi-model cluster or CPU-only -> do not guess!
+        return dict(sbatch_args)
+    gpu_type = models[0]
+
+    out = dict(sbatch_args)
+    for key in ("gpus-per-node", "gpus", "G"):
+        val = out.get(key)
+        if val is not None and re.fullmatch(r"\d+", str(val).strip()):
+            count = str(val).strip()
+            out.pop(key)
+            out["gpus-per-node"] = f"{gpu_type}:{count}"
+            return out
+
+    gres_val = out.get("gres")
+    if gres_val is not None and isinstance(gres_val, str):
+        m = re.fullmatch(r"gpu:(\d+)", gres_val.strip(), re.IGNORECASE)
+        if m:
+            out.pop("gres")
+            out["gpus-per-node"] = f"{gpu_type}:{m.group(1)}"
+            return out
+
+    return out

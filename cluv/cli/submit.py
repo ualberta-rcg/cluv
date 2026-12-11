@@ -237,9 +237,12 @@ def _with_comment_and_data_env(
     *,
     comment_tag: str,
     data_dir_resolved: str | None = None,
+    intel=None,
 ) -> Submission:
-    """Rebuild `sbatch_command` stamping audit `--comment` and optional `CLUV_DATA_DIR`."""
-    new_args = dict(submission.sbatch_args)
+    """Rebuild `sbatch_command` stamping audit `--comment`, typed GPU flag, and optional `CLUV_DATA_DIR`."""
+    from cluv.cli.selector import resolve_bare_gpu_flag
+
+    new_args = resolve_bare_gpu_flag(dict(submission.sbatch_args), intel)
     existing_comment = str(new_args.get("comment", "")).strip()
     new_args["comment"] = f"{existing_comment};{comment_tag}" if existing_comment else comment_tag
 
@@ -424,6 +427,11 @@ async def submit(
             ]
             eliminated = []
 
+        from cluv.cli.selector import preflight_check_submission
+
+        for warn_msg in preflight_check_submission(survivors[0].submission, survivors[0].intel):
+            console.print(f"[yellow]Preflight warning:[/yellow] {warn_msg}")
+
         if dry_run:
             win_sub = survivors[0].submission
             console.print(
@@ -470,7 +478,10 @@ async def submit(
                 )
                 comment_tag = f"dirty-cluv:score={cs.score:.2f},lfs={lfs_tag},est={est_tag}"
                 final_sub = _with_comment_and_data_env(
-                    sub, comment_tag=comment_tag, data_dir_resolved=staged_path
+                    sub,
+                    comment_tag=comment_tag,
+                    data_dir_resolved=staged_path,
+                    intel=cs.intel,
                 )
 
                 job = await submit_job(final_sub, log_path)
@@ -1091,6 +1102,10 @@ def get_job_env_vars(
     # can't always be identified from inside the job: a job submitted to `trillium-gpu` reports
     # `CC_CLUSTER=trillium`, and Killarney/Vulcan only set `CC_CLUSTER` in a login shell.
     env_vars["CLUV_CLUSTER"] = cluster
+    # Alliance prologs default XDG_CACHE_HOME to node-local $SLURM_TMPDIR/cache (small & wiped at job end);
+    # redirect caches to $SCRATCH unless explicitly overridden in [tool.cluv.env].
+    env_vars.setdefault("HF_HOME", "$SCRATCH/hf_cache")
+    env_vars.setdefault("XDG_CACHE_HOME", "$SCRATCH/cache")
     return env_vars
 
 

@@ -29,7 +29,11 @@ from cluv.cli.advisor import (
     validate_advisor_response,
 )
 from cluv.cli.intel import parse_intel_bundle
-from cluv.cli.selector import evaluate_and_rank
+from cluv.cli.selector import (
+    evaluate_and_rank,
+    preflight_check_submission,
+    resolve_bare_gpu_flag,
+)
 from cluv.cli.staging import _is_remote_path_still_needed, format_disconnected_ledger_reminders
 from cluv.config import CluvConfig, PartialClusterConfig, SelectionConfig
 from cluv.slurm import (
@@ -43,6 +47,7 @@ from cluv.slurm import (
     parse_sshare_fallback,
     parse_test_only_output,
     parse_usable_gpus,
+    valid_softmig_denominators,
 )
 
 # ---------------------------------------------------------------------------
@@ -504,3 +509,53 @@ def test_advisor_retry_recovers_on_attempt_2_and_fails_cleanly_after_3():
     with pytest.raises(ValueError, match="failed validation after 3 attempts"):
         call_advisor_with_retries(payload, expected, chat_fn=_always_bad, max_attempts=3)
     assert calls == 3
+
+
+# ---------------------------------------------------------------------------
+# Alliance-Slurm alignment tests (Soft-MIG, preflight, typed GPU rewrite)
+# ---------------------------------------------------------------------------
+
+
+def test_softmig_shard_discovery_and_denominators():
+    sinfo_out = (
+        "gpubase_bygpu_b1*|3:00:00|4|gpu:l40s:4(S:0-1),shard:l40s:16(S:0-1)|64|515000\n"
+        "gpubase_bygpu_b2|12:00:00|212|gpu:l40s:4(S:0-1)|64|515000\n"
+    )
+    caps = parse_partition_topology(sinfo_out)
+    assert caps[0].shards_per_node == 16
+    assert caps[1].shards_per_node == 0
+    assert valid_softmig_denominators(4, 16) == [2, 4]
+    assert valid_softmig_denominators(4, 0) == []
+
+
+def test_preflight_catches_shebang_partition_mem_time_and_bad_softmig(tmp_path: Path):
+    bad_script = tmp_path / "bad.sh"
+    bad_script.write_text("#!/bin/sh\necho hi\n")
+    sub = _make_sub("vulcan", {"partition": "gpubase_bygpu_b1", "gres": "gpu:l40s.1:2"}, bad_script)
+    warns = preflight_check_submission(sub, intel=_make_intel())
+    joined = "\n".join(warns)
+    assert "#!/bin/bash" in joined
+    assert "--partition" in joined
+    assert "--time" in joined
+    assert "--mem" in joined
+    assert ".1" in joined
+    assert "count must be 1" in joined
+
+    good_script = tmp_path / "good.sh"
+    good_script.write_text("#!/bin/bash\n#SBATCH --time=1:00:00\n#SBATCH --mem=8G\necho ok\n")
+    sub_ok = _make_sub("vulcan", {"gpus-per-node": "l40s:1"}, good_script)
+    assert preflight_check_submission(sub_ok, intel=_make_intel()) == []
+
+
+def test_resolve_bare_gpu_flag_upgrades_to_typed_gpus_per_node():
+    intel = _make_intel(gpu_model="l40s")
+    assert resolve_bare_gpu_flag({"gpus": "1", "time": "1:00:00"}, intel) == {
+        "time": "1:00:00",
+        "gpus-per-node": "l40s:1",
+    }
+    assert resolve_bare_gpu_flag({"gres": "gpu:2"}, intel) == {"gpus-per-node": "l40s:2"}
+    # Already typed MIG/GPU flags are untouched
+    assert resolve_bare_gpu_flag({"gpus-per-node": "a100_3g.20gb:1"}, intel) == {
+        "gpus-per-node": "a100_3g.20gb:1"
+    }
+    assert resolve_bare_gpu_flag({"gres": "gpu:l40s.4:1"}, intel) == {"gres": "gpu:l40s.4:1"}

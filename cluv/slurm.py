@@ -430,6 +430,24 @@ class PartitionCap:
     gpus_per_node: int
     cpus_per_node: int
     mem_mb_per_node: int
+    shards_per_node: int = 0
+
+
+_SHARD_GRES_RE = re.compile(r"shard:([^:(,]+):(\d+)", re.IGNORECASE)
+
+
+def valid_softmig_denominators(gpus_per_node: int, shards_per_node: int) -> list[int]:
+    """Return valid Soft-MIG denominators (>1) dividing `shards_per_node // gpus_per_node`.
+
+    Per the Alliance Slurm spec: `shard:l40s:16` on 4 GPUs -> 4 shards/GPU ->
+    valid denominators `[2, 4]` (`--gres=gpu:l40s.2:1` or `gpu:l40s.4:1`; `.1` is rejected).
+    """
+    if gpus_per_node <= 0 or shards_per_node <= 0:
+        return []
+    spg = shards_per_node // gpus_per_node
+    if spg <= 1:
+        return []
+    return [d for d in range(2, spg + 1) if spg % d == 0]
 
 
 @dataclass(frozen=True)
@@ -644,10 +662,14 @@ def parse_partition_topology(output: str) -> list[PartitionCap]:
         gres_raw = parts[3]
         gpu_model: str | None = None
         gpus_per_node = 0
+        shards_per_node = 0
         m_g = GRES_RE.search(gres_raw)
         if m_g:
             gpu_model = gpu_base_model(m_g.group(1))
             gpus_per_node = int(m_g.group(2))
+        m_sh = _SHARD_GRES_RE.search(gres_raw)
+        if m_sh:
+            shards_per_node = int(m_sh.group(2))
         cpus_per_node = 0
         mem_mb_per_node = 0
         if len(parts) >= 5:
@@ -667,6 +689,7 @@ def parse_partition_topology(output: str) -> list[PartitionCap]:
                 gpus_per_node=gpus_per_node,
                 cpus_per_node=cpus_per_node,
                 mem_mb_per_node=mem_mb_per_node,
+                shards_per_node=shards_per_node,
             )
         )
     return caps
