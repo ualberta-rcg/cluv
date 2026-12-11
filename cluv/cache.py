@@ -13,7 +13,14 @@ import yaml
 
 from cluv.remote import Remote
 from cluv.sbatch_args import SbatchArgs
-from cluv.slurm import AccountFairshare, PartitionCap, ReservationInfo, StorageStats
+from cluv.slurm import (
+    AccountFairshare,
+    CompetingQueueBucket,
+    PartitionCap,
+    ReservationInfo,
+    RunningPoolBucket,
+    StorageStats,
+)
 from cluv.utils import find_pyproject
 
 logger = logging.getLogger(__name__)
@@ -106,6 +113,8 @@ class CachedClusterIntel:
     own_job_states: dict[str, int] = dataclasses.field(default_factory=dict)
     partition_caps: list[PartitionCap] = dataclasses.field(default_factory=list)
     reservations: list[ReservationInfo] = dataclasses.field(default_factory=list)
+    competing_queue: list[CompetingQueueBucket] = dataclasses.field(default_factory=list)
+    running_turnover: list[RunningPoolBucket] = dataclasses.field(default_factory=list)
     motd_banner: str = ""
 
 
@@ -171,10 +180,12 @@ def save_cluster_intel(cluster: str, intel: CachedClusterIntel) -> None:
 
 
 def record_cluster_outcome(outcome: ClusterOutcome) -> None:
-    """Passively store an observed wait outcome (deduplicated by cluster + job_id)."""
+    """Passively store an observed wait outcome (deduped by cluster + job_id + submit date for JobID rollover safety)."""
     cache = read_cache()
     if any(
-        o.cluster == outcome.cluster and o.job_id == outcome.job_id
+        o.cluster == outcome.cluster
+        and o.job_id == outcome.job_id
+        and _ensure_utc(o.submitted_at).date() == _ensure_utc(outcome.submitted_at).date()
         for o in cache.cluster_outcomes
     ):
         return

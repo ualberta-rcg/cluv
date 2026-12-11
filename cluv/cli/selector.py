@@ -83,6 +83,15 @@ class CandidateScore:
     fairshare: AccountFairshare | None = None
     usable_gpus: int = 0
     eligible_nodes: int = 0
+    eligible_gpus: int = 0
+    job_cluster_fraction: float = 0.0
+    competing_jobs: int = 0
+    rank_in_competing: int = 0
+    rank_pct: float | None = None
+    running_nodes: int = 0
+    nodes_free_3h: int = 0
+    gpus_free_3h: int = 0
+    long_running_lock_pct: float | None = None
     own_pending: int = 0
     scratch_free_gib: float | None = None
     is_home_cluster: bool = False
@@ -217,26 +226,39 @@ def _resolve_fairshare(
 
 def _compute_hardware_fit(
     intel: CachedClusterIntel, req: JobRequestSummary
-) -> tuple[str | None, int, int]:
-    """Check hardware/walltime compatibility. Returns (disqualify_reason, usable_gpus, elig_nodes)."""
+) -> tuple[str | None, int, int, int, set[str]]:
+    """Check hardware/walltime compatibility.
+
+    Returns `(disqualify_reason, usable_gpus, elig_nodes, elig_gpus, competing_partitions)`.
+    `competing_partitions` includes ALL overlapping partitions sharing the same
+    physical GPU/CPU pool (not just the job's exact walltime tier).
+    """
     caps = intel.partition_caps
     if not caps:
-        # No topology info available -> don't hard-eliminate on missing metadata
         usable = (
             intel.usable_gpus.get(req.gpu_model, intel.usable_gpus.get("gpu", 0))
             if req.gpu_model
             else sum(v for k, v in intel.usable_gpus.items() if k != "gpu") or intel.usable_gpus.get("gpu", 0)
         )
-        return None, usable, 0
+        return None, usable, 0, 0, set()
 
-    matching = []
+    # Pool-matching partitions (all walltime tiers sharing the same physical hardware)
+    pool_matching = []
     for p in caps:
-        # GPU model / count filter
         if req.gpu_count > 0:
             if p.gpus_per_node <= 0:
                 continue
             if req.gpu_model and p.gpu_model and p.gpu_model != req.gpu_model:
                 continue
+        else:
+            if p.gpus_per_node > 0 and any(c.gpus_per_node == 0 for c in caps):
+                continue
+        pool_matching.append(p)
+
+    # Size-matching partitions (nodes big enough for one node of this request)
+    matching = []
+    for p in pool_matching:
+        if req.gpu_count > 0:
             per_node_need = math.ceil(req.gpu_count / max(req.nodes, 1))
             if p.gpus_per_node < per_node_need:
                 continue
@@ -250,17 +272,31 @@ def _compute_hardware_fit(
         if req.gpu_count > 0:
             have = sorted({p.gpu_model for p in caps if p.gpu_model})
             want = f"{req.gpu_count}x {req.gpu_model or 'gpu'}"
-            return f"no matching GPU hardware (want {want}, has {have or 'none'})", 0, 0
-        return f"node resources too small (want {req.cpus} CPU / {req.mem_mb} MB)", 0, 0
+            return f"no matching GPU hardware (want {want}, has {have or 'none'})", 0, 0, 0, set()
+        return f"node resources too small (want {req.cpus} CPU / {req.mem_mb} MB)", 0, 0, 0, set()
 
     if req.walltime_sec is not None:
         wt_ok = [p for p in matching if p.max_time_sec is None or p.max_time_sec >= req.walltime_sec]
         if not wt_ok:
             max_h = max((p.max_time_sec or 0.0) for p in matching) / 3600.0
-            return f"walltime {req.walltime_sec / 3600:.1f}h exceeds cluster max {max_h:.1f}h", 0, 0
+            return (
+                f"walltime {req.walltime_sec / 3600:.1f}h exceeds cluster max {max_h:.1f}h",
+                0,
+                0,
+                0,
+                set(),
+            )
         matching = wt_ok
 
     elig_nodes = max(p.nodes for p in matching)
+    elig_gpus = max(p.nodes * p.gpus_per_node for p in matching) if req.gpu_count > 0 else 0
+    competing_parts = {p.partition for p in pool_matching}
+
+    if req.nodes > elig_nodes:
+        return f"needs {req.nodes} nodes, but only {elig_nodes} eligible on cluster", 0, elig_nodes, elig_gpus, competing_parts
+    if req.gpu_count > 0 and elig_gpus > 0 and req.gpu_count > elig_gpus:
+        return f"needs {req.gpu_count} GPUs, but only {elig_gpus} eligible on cluster", 0, elig_nodes, elig_gpus, competing_parts
+
     if req.gpu_count > 0:
         if req.gpu_model and req.gpu_model in intel.usable_gpus:
             usable = intel.usable_gpus[req.gpu_model]
@@ -269,7 +305,51 @@ def _compute_hardware_fit(
             usable = sum(intel.usable_gpus.get(m, 0) for m in models) or intel.usable_gpus.get("gpu", 0)
     else:
         usable = 0
-    return None, usable, elig_nodes
+    return None, usable, elig_nodes, elig_gpus, competing_parts
+
+
+def compute_kamil_and_running_metrics(
+    intel: CachedClusterIntel,
+    competing_parts: set[str],
+    our_effective_levelfs: float,
+) -> tuple[int, int, float | None, int, int, int, float | None]:
+    """Compute Kamil's competing queue rank & running-job turnover across overlapping partitions.
+
+    Returns `(competing_jobs, rank_in_competing, rank_pct, running_nodes,
+              nodes_free_3h, gpus_free_3h, long_running_lock_pct)`.
+    """
+    # 1. Competing pending jobs & rank (using PII-free LevelFS buckets)
+    competing_jobs = 0
+    jobs_ahead = 0
+    for b in intel.competing_queue:
+        if competing_parts and b.partition not in competing_parts:
+            continue
+        competing_jobs += b.job_count
+        if b.levelfs_bucket > our_effective_levelfs:
+            jobs_ahead += b.job_count
+
+    if competing_jobs > 0:
+        rank = jobs_ahead + 1
+        rank_pct: float | None = (rank / (competing_jobs + 1)) * 100.0
+    else:
+        rank = 1
+        rank_pct = 0.0 if intel.competing_queue else None
+
+    # 2. Running load, short-horizon freeing (<3h), and long-running lock (>12h)
+    r_nodes = 0
+    n_free_3h = 0
+    g_free_3h = 0
+    n_locked = 0
+    for rb in intel.running_turnover:
+        if competing_parts and rb.partition not in competing_parts:
+            continue
+        r_nodes += rb.running_nodes
+        n_free_3h += rb.nodes_free_3h
+        g_free_3h += rb.gpus_free_3h
+        n_locked += rb.nodes_locked_gt12h
+
+    lock_pct: float | None = (n_locked / r_nodes * 100.0) if r_nodes > 0 else None
+    return competing_jobs, rank, rank_pct, r_nodes, n_free_3h, g_free_3h, lock_pct
 
 
 def _cluster_policies(
@@ -378,20 +458,21 @@ def evaluate_and_rank(
                 cluster_eliminated.append(cs)
                 continue
 
-            # Gate 3: hardware & walltime fit
-            hw_err, usable_gpus, elig_nodes = _compute_hardware_fit(intel, req)
+            # Gate 3: hardware, walltime & cluster capacity fit
+            hw_err, usable_gpus, elig_nodes, elig_gpus, comp_parts = _compute_hardware_fit(intel, req)
             cs.usable_gpus = usable_gpus
             cs.eligible_nodes = elig_nodes
+            cs.eligible_gpus = elig_gpus
             if hw_err:
                 cs.eliminated_reason = hw_err
                 cluster_eliminated.append(cs)
                 continue
 
-            # Gate 4: fairshare / sleeping account
+            # Gate 4: fairshare (waking def-* is HIGH priority, NOT eliminated!)
             fs = _resolve_fairshare(intel, req.account)
             cs.fairshare = fs
-            if fs is not None and fs.sleeping:
-                cs.eliminated_reason = f"account '{fs.account}' sleeping (RawShares={fs.raw_shares})"
+            if fs is not None and fs.sleeping and not fs.waking_def:
+                cs.eliminated_reason = f"account '{fs.account}' has no allocation (RawShares={fs.raw_shares})"
                 cluster_eliminated.append(cs)
                 continue
 
@@ -408,43 +489,94 @@ def evaluate_and_rank(
                         cluster_eliminated.append(cs)
                         continue
 
-            # Whole-node cluster utilization check (e.g. Trillium allocates entire nodes!)
+            # Cluster-size impact: don't swamp a tiny 10-node cluster with a 2-node job!
+            frac_nodes = (req.nodes / elig_nodes) if elig_nodes > 0 else 0.0
+            frac_gpus = (req.gpu_count / elig_gpus) if (req.gpu_count > 0 and elig_gpus > 0) else 0.0
+            job_frac = max(frac_nodes, frac_gpus)
+            cs.job_cluster_fraction = job_frac
+            if elig_nodes > 0 and job_frac > cfg.max_cluster_fraction_soft:
+                cs.soft_eliminated = True
+                cs.soft_reason = (
+                    f"job takes {job_frac * 100:.0f}% of small {elig_nodes}-node cluster"
+                )
+                cs.reasons.append(cs.soft_reason)
+
+            # Whole-node cluster utilization check (e.g. Trillium CPU requires full 192-core nodes!)
             fill = _node_fill_pct(intel, req)
             cs.node_fill_pct = fill
             if whole_node_only and fill is not None and fill < 50.0:
                 cs.soft_eliminated = True
-                cs.soft_reason = f"whole-node cluster (job uses only {fill:.0f}% of a node)"
-                cs.reasons.append(cs.soft_reason)
-
-            # Soft-elimination flag for severely over-allocated accounts
-            if fs is not None and fs.scaled_levelfs < cfg.min_levelfs_soft_floor:
-                cs.soft_eliminated = True
                 if not cs.soft_reason:
-                    cs.soft_reason = (
-                        f"low fairshare (LevelFS={fs.scaled_levelfs:.3f} < {cfg.min_levelfs_soft_floor})"
-                    )
-                cs.reasons.append(f"very low LevelFS ({fs.scaled_levelfs:.3f})")
+                    cs.soft_reason = f"whole-node cluster (job uses only {fill:.0f}% of a node)"
+                cs.reasons.append(f"whole-node ({fill:.0f}% fill)")
+
+            # Effective LevelFS: waking def-* jumps to top default priority (0% recent usage)
+            if fs is None:
+                eff_lfs = 1.0
+            elif fs.waking_def:
+                eff_lfs = 10.0
+                cs.reasons.append("waking def (0% used)")
+            else:
+                eff_lfs = fs.scaled_levelfs
+                if eff_lfs < cfg.min_levelfs_soft_floor:
+                    cs.soft_eliminated = True
+                    if not cs.soft_reason:
+                        cs.soft_reason = (
+                            f"low fairshare (LevelFS={eff_lfs:.3f} < {cfg.min_levelfs_soft_floor})"
+                        )
+                    cs.reasons.append(f"very low LevelFS ({eff_lfs:.3f})")
+
+            # Kamil's 4 metrics + running turnover across overlapping partitions
+            (
+                comp_jobs,
+                rank_in_comp,
+                rank_pct,
+                r_nodes,
+                n_free_3h,
+                g_free_3h,
+                lock_pct,
+            ) = compute_kamil_and_running_metrics(intel, comp_parts, eff_lfs)
+            cs.competing_jobs = comp_jobs
+            cs.rank_in_competing = rank_in_comp
+            cs.rank_pct = rank_pct
+            cs.running_nodes = r_nodes
+            cs.nodes_free_3h = n_free_3h
+            cs.gpus_free_3h = g_free_3h
+            cs.long_running_lock_pct = lock_pct
 
             # --- Stage 2: transparent additive score ---
             score = 0.0
             if fs is not None:
-                lfs_clamped = min(max(fs.scaled_levelfs, 0.01), 100.0)
-                lfs_term = 2.0 * math.log10(lfs_clamped)  # [-4.0 .. +4.0]
-                cls_term = _ACCOUNT_CLASS_BONUS.get(fs.account_class, 0.0)
-                score += lfs_term + cls_term
-                cs.reasons.append(f"LevelFS={fs.scaled_levelfs:.2f} ({fs.account_class})")
+                lfs_clamped = min(max(eff_lfs, 0.01), 100.0)
+                score += 2.0 * math.log10(lfs_clamped) + _ACCOUNT_CLASS_BONUS.get(fs.account_class, 0.0)
+                if not fs.waking_def:
+                    cs.reasons.append(f"LevelFS={fs.scaled_levelfs:.2f} ({fs.account_class})")
+
+            # Kamil queue rank signal (higher priority among competing jobs + more nodes per job ahead)
+            if rank_pct is not None and comp_jobs > 0:
+                score += 1.5 * (1.0 - rank_pct / 100.0)
+                if elig_nodes > 0:
+                    score += 0.6 * math.log1p(elig_nodes / max(rank_in_comp, 1))
+                cs.reasons.append(f"rank {rank_in_comp}/{comp_jobs} ({rank_pct:.0f}%)")
+
+            # Cluster size & low-impact preference
+            if elig_nodes > 0:
+                score += 0.6 * math.log1p(elig_nodes) - 3.0 * job_frac
+
+            # Running-job turnover (capacity freeing soon vs locked under >12h jobs)
+            free_3h = g_free_3h if req.gpu_count > 0 else n_free_3h
+            if free_3h > 0:
+                score += 0.6 * math.log1p(free_3h)
+            if lock_pct is not None:
+                score -= 0.8 * (lock_pct / 100.0)
 
             if req.gpu_count > 0:
-                score += 1.2 * math.log1p(usable_gpus)
+                score += 1.0 * math.log1p(usable_gpus)
                 if usable_gpus >= req.gpu_count:
-                    score += 0.8
+                    score += 0.6
                     cs.reasons.append(f"{usable_gpus} usable GPUs")
                 elif usable_gpus == 0:
-                    score -= 0.5
-                    cs.reasons.append("0 usable GPUs")
-
-            if elig_nodes > 0:
-                score += 0.4 * math.log1p(elig_nodes)
+                    score -= 0.4
 
             own_pd = intel.own_job_states.get("PENDING", 0)
             cs.own_pending = own_pd
@@ -452,13 +584,11 @@ def evaluate_and_rank(
                 score -= 0.4 * math.log1p(own_pd)
                 cs.reasons.append(f"{own_pd} own PD")
 
-            # Home-cluster locality bonus (scales with data_dir_gib so large datasets stay home)
             if is_home:
                 loc_bonus = 0.4 + 0.5 * math.log1p(max(data_dir_gib, 0.0))
                 score += loc_bonus
-                cs.reasons.append("home cluster (no data transfer)")
+                cs.reasons.append("home cluster")
 
-            # Passive historical wait calibration from our own past jobs
             outs = (
                 outcomes_by_cluster.get(cluster)
                 if outcomes_by_cluster is not None
@@ -467,7 +597,7 @@ def evaluate_and_rank(
             if outs and len(outs) >= 3:
                 med_wait_h = sorted(o.wait_sec for o in outs)[len(outs) // 2] / 3600.0
                 score -= 0.3 * math.log1p(med_wait_h)
-                cs.reasons.append(f"past med wait {med_wait_h:.1f}h")
+                cs.reasons.append(f"past med {med_wait_h:.1f}h")
 
             cs.score = round(score, 3)
             cluster_candidates.append(cs)
@@ -552,11 +682,10 @@ async def probe_top_k_test_only(
                 rejected.append(cs)
             continue
         if res.est_wait_sec is not None:
-            # Gentle clamped adjustment: +0.5 if < 15m, down to -0.6 if > 24h
+            # Validation only — per Alliance scheduling consensus, --test-only is
+            # too noisy on massive GP clusters to alter cluster scores!
             est_h = res.est_wait_sec / 3600.0
-            adj = max(min(0.5 - 0.35 * math.log1p(est_h), 0.5), -0.6)
-            cs.score = round(cs.score + adj, 3)
-            cs.reasons.append(f"test-only ~{est_h:.1f}h")
+            cs.reasons.append(f"test-only ok (~{est_h:.1f}h, unranked)")
         kept.append(cs)
 
     final_survivors = sorted(kept + rest, key=lambda c: c.score, reverse=True)

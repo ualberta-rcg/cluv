@@ -409,14 +409,48 @@ def parse_diskusage_report(output: str) -> StorageStats:
 
 @dataclass(frozen=True)
 class AccountFairshare:
-    """Fairshare standing for one Slurm account (from `sshare2` or `sshare -l`)."""
+    """Fairshare standing for one Slurm account (from `sshare2` or `sshare -l`).
+
+    On Alliance clusters, a `def-*` account with `RawShares == 1` is *sleeping*
+    (has not run recently): submitting wakes it with its full default share and
+    0 recent usage -> high priority (`waking_def=True`, NOT `sleeping=True`!).
+    """
 
     account: str
     raw_shares: int
-    percent_use: float | None  # None when RawShares <= 1 ("NA" / sleeping)
+    percent_use: float | None  # None when RawShares <= 1 ("NA")
     scaled_levelfs: float
     account_class: str  # 'rrg' | 'aip' | 'rpp' | 'ctb' | 'def' | 'cc-debug' | 'other'
-    sleeping: bool = False
+    sleeping: bool = False  # True ONLY for non-def / zero-share accounts with no real alloc
+    waking_def: bool = False  # True for def-* with RawShares <= 1 (0% recent usage -> high priority!)
+
+
+@dataclass(frozen=True)
+class CompetingQueueBucket:
+    """PII-free bucketed competing pending queue summary for Kamil's 4-metric rank.
+
+    Stores ONLY `(partition, levelfs_bucket, job_count)` — other groups' account
+    names are NEVER persisted to cache!
+    """
+
+    partition: str
+    levelfs_bucket: float
+    job_count: int
+
+
+@dataclass(frozen=True)
+class RunningPoolBucket:
+    """PII-free running-job load and short-horizon freeing schedule per partition."""
+
+    partition: str
+    running_jobs: int
+    running_nodes: int
+    running_gpus: int
+    nodes_free_1h: int
+    nodes_free_3h: int
+    gpus_free_1h: int
+    gpus_free_3h: int
+    nodes_locked_gt12h: int
 
 
 @dataclass(frozen=True)
@@ -510,13 +544,17 @@ def parse_sshare2(output: str) -> dict[str, AccountFairshare]:
                 pct_use = float(pct_s.rstrip("%"))
             except ValueError:
                 pct_use = None
+        acct_cls = classify_account(acct)
+        waking_def = (acct_cls == "def" and raw_shares <= 1)
+        sleeping = (raw_shares <= 0) or (acct_cls != "def" and raw_shares <= 1)
         result[acct] = AccountFairshare(
             account=acct,
             raw_shares=raw_shares,
             percent_use=pct_use,
             scaled_levelfs=min(scaled_lfs, 1e4) if scaled_lfs == scaled_lfs else 0.0,
-            account_class=classify_account(acct),
-            sleeping=(raw_shares <= 1),
+            account_class=acct_cls,
+            sleeping=sleeping,
+            waking_def=waking_def,
         )
     return result
 
@@ -553,13 +591,17 @@ def parse_sshare_fallback(output: str) -> dict[str, AccountFairshare]:
             except ValueError:
                 lfs = 0.0
         pct = (norm_usage / norm_shares * 100.0) if norm_shares > 0 else None
+        acct_cls = classify_account(acct)
+        waking_def = (acct_cls == "def" and raw_shares <= 1)
+        sleeping = (raw_shares <= 0) or (acct_cls != "def" and raw_shares <= 1)
         result[acct] = AccountFairshare(
             account=acct,
             raw_shares=raw_shares,
             percent_use=pct,
             scaled_levelfs=lfs,
-            account_class=classify_account(acct),
-            sleeping=(raw_shares <= 1),
+            account_class=acct_cls,
+            sleeping=sleeping,
+            waking_def=waking_def,
         )
     return result
 
@@ -768,3 +810,108 @@ def parse_test_only_output(
         est_wait_sec=wait_sec,
         routed_partition=routed,
     )
+
+
+# Log-spaced LevelFS buckets (strictly PII-free: account names discarded immediately)
+_LEVELFS_BINS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 1000.0)
+
+
+def _quantize_levelfs(val: float) -> float:
+    for edge in _LEVELFS_BINS:
+        if val <= edge:
+            return edge
+    return _LEVELFS_BINS[-1]
+
+
+def parse_competing_queue(
+    squeue_pd_output: str,
+    account_levelfs: dict[str, AccountFairshare],
+) -> list[CompetingQueueBucket]:
+    """Aggregate `squeue -h -t PD -o "%P|%a"` + account LevelFS into PII-free buckets.
+
+    No usernames or other groups' account names are retained in the output.
+    """
+    counts: dict[tuple[str, float], int] = defaultdict(int)
+    for line in squeue_pd_output.splitlines():
+        if "|" not in line:
+            continue
+        part_raw, _, acct_raw = line.partition("|")
+        acct = acct_raw.strip()
+        parts = [p.strip().rstrip("*") for p in part_raw.split(",") if p.strip()]
+        if not parts:
+            continue
+        fs = account_levelfs.get(acct)
+        if fs is None:
+            lfs = 1.0
+        elif fs.waking_def:
+            lfs = 10.0
+        else:
+            lfs = fs.scaled_levelfs
+        bucket = _quantize_levelfs(lfs)
+        # Count under primary partition (first listed) to avoid double-counting multi-partition specs
+        counts[(parts[0], bucket)] += 1
+    return [
+        CompetingQueueBucket(partition=p, levelfs_bucket=b, job_count=c)
+        for (p, b), c in sorted(counts.items())
+    ]
+
+
+def parse_running_turnover(squeue_r_output: str) -> list[RunningPoolBucket]:
+    """Aggregate `squeue -h -t R -o "%P|%L|%D|%b"` into per-partition running load & freeing rates.
+
+    Zero usernames or job names. Tolerates special TimeLeft tokens ('UNLIMITED', 'INVALID', etc.).
+    """
+    agg: dict[str, list[int]] = {}
+    for line in squeue_r_output.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 3:
+            continue
+        part = parts[0].split(",", 1)[0].strip().rstrip("*")
+        if not part:
+            continue
+        tl_s = parts[1]
+        try:
+            rem_sec = parse_slurm_time(tl_s).total_seconds()
+        except ValueError:
+            rem_sec = 12 * 3600.0  # unknown/UNLIMITED -> treat as long-running
+        try:
+            nodes = max(int(parts[2]), 1)
+        except ValueError:
+            nodes = 1
+        gres_s = parts[3] if len(parts) >= 4 else ""
+        gpus = 0
+        for m in GRES_RE.finditer(gres_s):
+            gpus += int(m.group(2))
+        if gpus == 0:
+            m_bare = re.search(r"gpu:(\d+)", gres_s, re.IGNORECASE)
+            if m_bare:
+                gpus = int(m_bare.group(1))
+        total_gpus = gpus * nodes if gpus > 0 else 0
+
+        acc = agg.setdefault(part, [0, 0, 0, 0, 0, 0, 0, 0])
+        acc[0] += 1  # running_jobs
+        acc[1] += nodes
+        acc[2] += total_gpus
+        if rem_sec <= 3600.0:
+            acc[3] += nodes
+            acc[5] += total_gpus
+        if rem_sec <= 3 * 3600.0:
+            acc[4] += nodes
+            acc[6] += total_gpus
+        if rem_sec > 12 * 3600.0:
+            acc[7] += nodes
+
+    return [
+        RunningPoolBucket(
+            partition=p,
+            running_jobs=v[0],
+            running_nodes=v[1],
+            running_gpus=v[2],
+            nodes_free_1h=v[3],
+            nodes_free_3h=v[4],
+            gpus_free_1h=v[5],
+            gpus_free_3h=v[6],
+            nodes_locked_gt12h=v[7],
+        )
+        for p, v in sorted(agg.items())
+    ]

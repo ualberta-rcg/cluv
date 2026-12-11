@@ -67,7 +67,8 @@ class PartialClusterConfig:
 
 
 # Built-in defaults for well-known Alliance cluster policies (overridable per cluster in pyproject.toml).
-DEFAULT_WHOLE_NODE_CLUSTERS = frozenset({"trillium", "trillium-gpu"})
+# Verified via Alliance docs: Trillium CPU requires full 192-core nodes, while Trillium-GPU allows 1/4-node (1 GPU) jobs.
+DEFAULT_WHOLE_NODE_CLUSTERS = frozenset({"trillium"})
 DEFAULT_NO_HOME_ON_COMPUTE_CLUSTERS = frozenset({"trillium", "trillium-gpu", "killarney"})
 
 
@@ -144,6 +145,9 @@ class SelectionConfig:
 
     max_race: int = 2
     """Default cap on simultaneous submissions when legacy `--race` is explicitly requested."""
+
+    max_cluster_fraction_soft: float = 0.20
+    """Soft-eliminate small clusters where this job alone would consume >20% of eligible nodes/GPUs."""
 
 
 @dataclass(frozen=True)

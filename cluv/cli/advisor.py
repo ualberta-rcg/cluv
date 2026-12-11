@@ -186,17 +186,22 @@ def build_advisor_payload(
                 "whole_node_only": cs.whole_node_only,
                 "node_fill_pct": round(cs.node_fill_pct, 1) if cs.node_fill_pct is not None else None,
                 "account_class": cs.fairshare.account_class if cs.fairshare else cs.request.account_class,
+                "waking_def": cs.fairshare.waking_def if cs.fairshare else False,
                 "scaled_levelfs": round(cs.fairshare.scaled_levelfs, 3) if cs.fairshare else None,
                 "percent_use": cs.fairshare.percent_use if cs.fairshare else None,
                 "usable_gpus": cs.usable_gpus,
                 "eligible_nodes": cs.eligible_nodes,
+                "eligible_gpus": cs.eligible_gpus,
+                "job_cluster_fraction_pct": round(cs.job_cluster_fraction * 100.0, 1),
+                "competing_jobs": cs.competing_jobs,
+                "rank_in_competing": cs.rank_in_competing,
+                "rank_pct": round(cs.rank_pct, 1) if cs.rank_pct is not None else None,
+                "running_nodes": cs.running_nodes,
+                "nodes_free_3h": cs.nodes_free_3h,
+                "gpus_free_3h": cs.gpus_free_3h,
+                "long_running_lock_pct": round(cs.long_running_lock_pct, 1) if cs.long_running_lock_pct is not None else None,
                 "own_pending": cs.own_pending,
                 "scratch_free_gib": round(cs.scratch_free_gib, 1) if cs.scratch_free_gib is not None else None,
-                "test_only_wait_hr": (
-                    round(cs.test_only.est_wait_sec / 3600.0, 2)
-                    if cs.test_only and cs.test_only.est_wait_sec is not None
-                    else None
-                ),
                 "deterministic_score": cs.score,
                 "reasons": cs.reasons,
             }
@@ -284,9 +289,13 @@ def _build_system_prompt(expected_clusters: list[str]) -> str:
     return (
         "You are an HPC Slurm cluster placement advisor. You are given a JSON payload with "
         "`job_request`, `survivors` (viable clusters), and `eliminated` (DO NOT select these). "
-        "Score EVERY cluster in `survivors` from 0.0 to 10.0 based on fairshare (`scaled_levelfs`, "
-        "`account_class`), `usable_gpus`, `whole_node_only` waste (`node_fill_pct`), home-cluster "
-        "data transfer cost (`data_dir_gib`, `is_home_cluster`), own pending load, and `test_only_wait_hr`. "
+        "Score EVERY cluster in `survivors` from 0.0 to 10.0 based on: "
+        "(1) fairshare (`scaled_levelfs`, `account_class`, and note `waking_def=true` means a sleeping "
+        "default account with 0% recent usage that wakes at top default priority!), "
+        "(2) cluster size & impact (`eligible_nodes`, avoid high `job_cluster_fraction_pct` that swamps tiny clusters), "
+        "(3) competing queue rank (`rank_in_competing` / `competing_jobs`, `rank_pct`), "
+        "(4) running-job turnover (`gpus_free_3h`/`nodes_free_3h`, penalize high `long_running_lock_pct`), "
+        "(5) `usable_gpus`, `whole_node_only` waste (`node_fill_pct`), and home-cluster data locality (`data_dir_gib`, `is_home_cluster`). "
         f"Valid survivor indices are: {idx_list}. "
         "Return ONLY a single raw JSON object (no markdown fences, no extra keys) matching:\n"
         '{"scores": [{"index": 0, "cluster": "<exact_name>", "score": 8.5, "reason": "<short reason>"}], '

@@ -169,8 +169,9 @@ def _render_decision_table(
     table.add_column("Cluster", style="bold magenta")
     table.add_column("Account")
     table.add_column("LevelFS", justify="right")
-    table.add_column("Usable GPUs", justify="right")
-    table.add_column("--test-only", justify="right")
+    table.add_column("Elig Nodes (Job%)", justify="right")
+    table.add_column("Rank / Competing", justify="right")
+    table.add_column("Free <3h", justify="right")
     table.add_column("Score", justify="right")
     has_advisor = any(cs.advisor_score is not None for cs in survivors)
     if has_advisor:
@@ -180,15 +181,29 @@ def _render_decision_table(
     for i, cs in enumerate(survivors):
         tag = "[bold green]★ WINNER[/bold green]" if i == chosen_idx else f"[cyan]#{i + 1}[/cyan]"
         acct = cs.fairshare.account if cs.fairshare else (cs.request.account or "-")
-        lfs = f"{cs.fairshare.scaled_levelfs:.2f}" if cs.fairshare else "-"
-        ug = str(cs.usable_gpus) if cs.request.gpu_count > 0 else "-"
-        to_str = (
-            f"~{cs.test_only.est_wait_sec / 3600:.1f}h"
-            if (cs.test_only and cs.test_only.est_wait_sec is not None)
-            else ("ok" if (cs.test_only and cs.test_only.ok) else "-")
+        if cs.fairshare and cs.fairshare.waking_def:
+            lfs = "[cyan]wake(0%)[/cyan]"
+        elif cs.fairshare:
+            lfs = f"{cs.fairshare.scaled_levelfs:.2f}"
+        else:
+            lfs = "-"
+        en_str = (
+            f"{cs.eligible_nodes} ({cs.job_cluster_fraction * 100:.0f}%)"
+            if cs.eligible_nodes > 0
+            else "-"
+        )
+        rank_str = (
+            f"{cs.rank_in_competing}/{cs.competing_jobs} ({cs.rank_pct:.0f}%)"
+            if (cs.competing_jobs > 0 and cs.rank_pct is not None)
+            else "-"
+        )
+        free_str = (
+            f"{cs.gpus_free_3h}g"
+            if cs.request.gpu_count > 0
+            else (f"{cs.nodes_free_3h}n" if cs.running_nodes > 0 else "-")
         )
         notes = cs.advisor_reason or ", ".join(cs.reasons[:3])
-        row = [tag, cs.submission.cluster, acct, lfs, ug, to_str, f"{cs.score:+.2f}"]
+        row = [tag, cs.submission.cluster, acct, lfs, en_str, rank_str, free_str, f"{cs.score:+.2f}"]
         if has_advisor:
             row.append(f"{cs.advisor_score:.1f}/10" if cs.advisor_score is not None else "-")
         row.append(notes)
@@ -200,6 +215,7 @@ def _render_decision_table(
             "[red]✗ SKIP[/red]",
             cs.submission.cluster,
             acct,
+            "-",
             "-",
             "-",
             "-",
@@ -279,7 +295,7 @@ async def submit(
     fetch_results: bool = True,
     parsable: bool = False,
     dry_run: bool = False,
-    test_only: bool = True,
+    test_only: bool = False,
     advisor: bool = False,
     data_dir: Path | None = None,
     race: bool = False,

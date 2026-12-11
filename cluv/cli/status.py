@@ -457,10 +457,14 @@ def _build_cluster_table(
             lines = []
             for acct, info in sorted(
                 intel.fairshare.items(),
-                key=lambda kv: (kv[1].sleeping, -kv[1].scaled_levelfs),
+                key=lambda kv: (kv[1].raw_shares <= 0, -kv[1].scaled_levelfs),
             )[:3]:
-                if info.sleeping:
-                    lines.append(Text(f"{acct}: sleeping", style="dim red"))
+                if info.raw_shares <= 0:
+                    lines.append(Text(f"{acct}: no shares", style="dim red"))
+                elif info.waking_def:
+                    lines.append(Text(f"{acct}: waking (0% used)", style="cyan"))
+                elif info.sleeping:
+                    lines.append(Text(f"{acct}: no alloc", style="dim red"))
                 else:
                     pct = f" ({info.percent_use:.0f}%)" if info.percent_use is not None else ""
                     style = "green" if info.scaled_levelfs >= 1.0 else "yellow"

@@ -271,8 +271,8 @@ def add_submit_args(subparsers: Subparsers):
         "--test-only",
         dest="test_only",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Run bounded `sbatch --test-only` sanity checks on the top surviving clusters (use --no-test-only to skip).",
+        default=False,
+        help="Opt-in `sbatch --test-only` flag/rejection validation on top surviving clusters (off by default; does not affect ranking).",
     )
     submit_parser.add_argument(
         "--advisor",

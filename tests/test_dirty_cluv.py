@@ -14,7 +14,9 @@ from cluv.cache import (
     RemoteStagingRecord,
     Submission,
     add_staging_record,
+    get_cluster_outcomes,
     get_staging_records,
+    record_cluster_outcome,
     update_staging_record_state,
 )
 from cluv.cli.advisor import (
@@ -38,11 +40,15 @@ from cluv.cli.staging import _is_remote_path_still_needed, format_disconnected_l
 from cluv.config import CluvConfig, PartialClusterConfig, SelectionConfig
 from cluv.slurm import (
     AccountFairshare,
+    CompetingQueueBucket,
     PartitionCap,
     ReservationInfo,
+    RunningPoolBucket,
     StorageStats,
+    parse_competing_queue,
     parse_partition_topology,
     parse_reservations,
+    parse_running_turnover,
     parse_sshare2,
     parse_sshare_fallback,
     parse_test_only_output,
@@ -87,7 +93,9 @@ root||0|0.000000|9465778141225||
     res = parse_sshare_fallback(raw)
     assert set(res) == {"aip-alpha", "def-beta"}
     assert abs(res["aip-alpha"].scaled_levelfs - 22.672433) < 1e-4
-    assert res["def-beta"].sleeping is True
+    # def-* with RawShares=1 is waking_def (0% recent usage -> high priority!), NOT dead/sleeping
+    assert res["def-beta"].waking_def is True
+    assert res["def-beta"].sleeping is False
     assert res["def-beta"].scaled_levelfs == 1e4
 
 
@@ -224,7 +232,7 @@ def test_elimination_gates_and_ranking(tmp_path: Path):
         "maint_c": [_make_sub("maint_c", base_args, script)],
         "wrong_gpu": [_make_sub("wrong_gpu", base_args, script)],
         "short_wt": [_make_sub("short_wt", base_args, script)],
-        "sleep_acct": [_make_sub("sleep_acct", {**base_args, "account": "def-sleep"}, script)],
+        "sleep_acct": [_make_sub("sleep_acct", {**base_args, "account": "rrg-noalloc"}, script)],
         "low_quota": [_make_sub("low_quota", base_args, script)],
         "hammered_def": [_make_sub("hammered_def", {**base_args, "account": "def-busy"}, script)],
         "healthy_rrg": [_make_sub("healthy_rrg", {**base_args, "account": "rrg-good"}, script)],
@@ -234,7 +242,7 @@ def test_elimination_gates_and_ranking(tmp_path: Path):
         "maint_c": _make_intel(maint_start=now + datetime.timedelta(hours=6)),
         "wrong_gpu": _make_intel(gpu_model="v100"),
         "short_wt": _make_intel(max_time_sec=12 * 3600),
-        "sleep_acct": _make_intel(acct="def-sleep", sleeping=True),
+        "sleep_acct": _make_intel(acct="rrg-noalloc", sleeping=True),
         "low_quota": _make_intel(scratch_free=10.0),  # need 2*50 + 5 = 105 GiB!
         "hammered_def": _make_intel(acct="def-busy", levelfs=0.2, usable_gpus=2),
         "healthy_rrg": _make_intel(acct="rrg-good", levelfs=3.5, usable_gpus=12),
@@ -254,7 +262,7 @@ def test_elimination_gates_and_ranking(tmp_path: Path):
     assert "maint_c" in elim_names and "maintenance" in (elim_names["maint_c"] or "")
     assert "wrong_gpu" in elim_names and "GPU hardware" in (elim_names["wrong_gpu"] or "")
     assert "short_wt" in elim_names and "walltime" in (elim_names["short_wt"] or "")
-    assert "sleep_acct" in elim_names and "sleeping" in (elim_names["sleep_acct"] or "")
+    assert "sleep_acct" in elim_names and "no allocation" in (elim_names["sleep_acct"] or "")
     assert "low_quota" in elim_names and "$SCRATCH" in (elim_names["low_quota"] or "")
 
     assert [s.submission.cluster for s in survivors] == ["healthy_rrg", "hammered_def"]
@@ -368,30 +376,44 @@ def test_whole_node_cluster_soft_eliminated_for_fractional_job_kept_for_full_nod
     script.write_text("#!/bin/bash\n#SBATCH --time=4:00:00\necho hi\n")
     now = datetime.datetime(2026, 12, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
-    # 1-GPU request: Trillium (whole_node_only=True, 4 GPUs/node -> 25% fill) soft-eliminated when Vulcan survives
+    # Trillium CPU (whole_node_only=True, 192 CPUs/node): 4-CPU job (2% fill) soft-eliminated when Vulcan survives
+    subs_cpu = {
+        "vulcan": [_make_sub("vulcan", {"cpus-per-task": 4, "time": "4:00:00"}, script)],
+        "trillium": [_make_sub("trillium", {"cpus-per-task": 4, "time": "4:00:00"}, script)],
+    }
+    intel_cpu = {
+        "vulcan": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={"aip-a": AccountFairshare("aip-a", 10000, 40.0, 2.0, "aip")},
+            partition_caps=[PartitionCap("cpu_b2", 12 * 3600, 50, None, 0, 64, 256000)],
+        ),
+        "trillium": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={"rrg-a": AccountFairshare("rrg-a", 10000, 20.0, 4.0, "rrg")},
+            partition_caps=[PartitionCap("compute", 24 * 3600, 200, None, 0, 192, 768000)],
+        ),
+    }
+    surv, elim = evaluate_and_rank(subs_cpu, intel_cpu, outcomes_by_cluster={}, now_utc=now)
+    assert [s.submission.cluster for s in surv] == ["vulcan"]
+    assert any(
+        e.submission.cluster == "trillium" and "whole-node" in (e.eliminated_reason or "")
+        for e in elim
+    )
+
+    # Trillium-GPU (verified fractional by 1/4 node = 1 GPU!): 1-GPU job is NOT soft-eliminated!
     subs_1g = {
         "vulcan": [_make_sub("vulcan", {"gres": "gpu:l40s:1", "time": "4:00:00"}, script)],
         "trillium-gpu": [_make_sub("trillium-gpu", {"gres": "gpu:l40s:1", "time": "4:00:00"}, script)],
     }
-    intel = {
+    intel_gpu = {
         "vulcan": _make_intel(gpu_model="l40s", gpus_per_node=4, usable_gpus=8, levelfs=2.0),
         "trillium-gpu": _make_intel(gpu_model="l40s", gpus_per_node=4, usable_gpus=16, levelfs=4.0),
     }
-    surv, elim = evaluate_and_rank(subs_1g, intel, outcomes_by_cluster={}, now_utc=now)
-    assert [s.submission.cluster for s in surv] == ["vulcan"]
-    assert any(
-        e.submission.cluster == "trillium-gpu" and "whole-node" in (e.eliminated_reason or "")
-        for e in elim
-    )
-
-    # 4-GPU full-node request: 100% fill -> Trillium competes normally and wins on higher LevelFS!
-    subs_4g = {
-        "vulcan": [_make_sub("vulcan", {"gres": "gpu:l40s:4", "time": "4:00:00"}, script)],
-        "trillium-gpu": [_make_sub("trillium-gpu", {"gres": "gpu:l40s:4", "time": "4:00:00"}, script)],
-    }
-    surv4, elim4 = evaluate_and_rank(subs_4g, intel, outcomes_by_cluster={}, now_utc=now)
-    assert len(elim4) == 0
-    assert [s.submission.cluster for s in surv4] == ["trillium-gpu", "vulcan"]
+    surv_g, elim_g = evaluate_and_rank(subs_1g, intel_gpu, outcomes_by_cluster={}, now_utc=now)
+    assert len(elim_g) == 0
+    assert {s.submission.cluster for s in surv_g} == {"vulcan", "trillium-gpu"}
 
 
 def test_no_home_on_compute_rejects_home_results_path(tmp_path: Path):
@@ -559,3 +581,141 @@ def test_resolve_bare_gpu_flag_upgrades_to_typed_gpus_per_node():
         "gpus-per-node": "a100_3g.20gb:1"
     }
     assert resolve_bare_gpu_flag({"gres": "gpu:l40s.4:1"}, intel) == {"gres": "gpu:l40s.4:1"}
+
+
+# ---------------------------------------------------------------------------
+# Kamil's 4 metrics, waking-def, cluster-size impact, running turnover, rollover
+# ---------------------------------------------------------------------------
+
+
+def test_waking_def_not_eliminated_and_beats_hammered_def(tmp_path: Path):
+    script = tmp_path / "job.sh"
+    script.write_text("#!/bin/bash\n#SBATCH --time=2:00:00\necho hi\n")
+    now = datetime.datetime(2026, 12, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    subs = {
+        "c_waking": [_make_sub("c_waking", {"account": "def-fresh", "time": "2:00:00"}, script)],
+        "c_hammered": [_make_sub("c_hammered", {"account": "def-busy", "time": "2:00:00"}, script)],
+    }
+    intel = {
+        "c_waking": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={
+                "def-fresh": AccountFairshare("def-fresh", 1, None, 0.0, "def", sleeping=False, waking_def=True)
+            },
+            partition_caps=[PartitionCap("cpu_b1", 3 * 3600, 100, None, 0, 64, 256000)],
+        ),
+        "c_hammered": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={
+                "def-busy": AccountFairshare("def-busy", 5000, 400.0, 0.2, "def", sleeping=False, waking_def=False)
+            },
+            partition_caps=[PartitionCap("cpu_b1", 3 * 3600, 100, None, 0, 64, 256000)],
+        ),
+    }
+    surv, elim = evaluate_and_rank(subs, intel, outcomes_by_cluster={}, now_utc=now)
+    assert len(elim) == 0
+    assert [s.submission.cluster for s in surv] == ["c_waking", "c_hammered"]
+    assert surv[0].score > surv[1].score
+
+
+def test_tiny_cluster_soft_eliminated_for_high_node_footprint(tmp_path: Path):
+    script = tmp_path / "job.sh"
+    script.write_text("#!/bin/bash\n#SBATCH --time=4:00:00\necho hi\n")
+    now = datetime.datetime(2026, 12, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    # Requesting 3 nodes on a 10-node cluster = 30% footprint (> 20% soft cap!) vs 3/200 = 1.5%
+    args = {"nodes": 3, "gres": "gpu:l40s:4", "time": "4:00:00"}
+    subs = {
+        "tiny_cluster": [_make_sub("tiny_cluster", args, script)],
+        "big_cluster": [_make_sub("big_cluster", args, script)],
+    }
+    intel = {
+        "tiny_cluster": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={"aip-x": AccountFairshare("aip-x", 10000, 30.0, 3.0, "aip")},
+            usable_gpus={"l40s": 12},
+            partition_caps=[PartitionCap("gpu_b2", 12 * 3600, 10, "l40s", 4, 64, 512000)],
+        ),
+        "big_cluster": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={"aip-x": AccountFairshare("aip-x", 10000, 40.0, 2.5, "aip")},
+            usable_gpus={"l40s": 20},
+            partition_caps=[PartitionCap("gpu_b2", 12 * 3600, 200, "l40s", 4, 64, 512000)],
+        ),
+    }
+    surv, elim = evaluate_and_rank(subs, intel, outcomes_by_cluster={}, now_utc=now)
+    assert [s.submission.cluster for s in surv] == ["big_cluster"]
+    assert any(
+        e.submission.cluster == "tiny_cluster" and "30%" in (e.eliminated_reason or "")
+        for e in elim
+    )
+
+
+def test_kamil_competing_queue_and_running_turnover_are_pii_free_and_accurate(tmp_path: Path):
+    acct_fs = {
+        "rrg-high": AccountFairshare("rrg-high", 50000, 10.0, 8.0, "rrg"),
+        "def-low": AccountFairshare("def-low", 5000, 300.0, 0.2, "def"),
+    }
+    squeue_pd = (
+        "gpubase_bygpu_b1|rrg-high\n"
+        "gpubase_bygpu_b1|rrg-high\n"
+        "gpubase_bygpu_b3|def-low\n"
+        "gpubase_bygpu_b3|def-low\n"
+        "gpubase_bygpu_b3|def-low\n"
+    )
+    buckets = parse_competing_queue(squeue_pd, acct_fs)
+    # Verify zero other-group account names in bucket repr!
+    assert "rrg-high" not in str(buckets) and "def-low" not in str(buckets)
+
+    squeue_r = (
+        "gpubase_bygpu_b1|0:45:00|2|gpu:l40s:4\n"     # frees in <1h (2 nodes, 8 gpus)
+        "gpubase_bygpu_b2|2:30:00|1|gpu:l40s:4\n"     # frees in <3h (1 node, 4 gpus)
+        "gpubase_bygpu_b5|3-00:00:00|5|gpu:l40s:4\n"  # locked >12h (5 nodes)
+    )
+    turnover = parse_running_turnover(squeue_r)
+    by_p = {t.partition: t for t in turnover}
+    assert by_p["gpubase_bygpu_b1"].gpus_free_1h == 8
+    assert by_p["gpubase_bygpu_b2"].gpus_free_3h == 4
+    assert by_p["gpubase_bygpu_b5"].nodes_locked_gt12h == 5
+
+    # Verify Kamil's 4 metrics in selector: our LevelFS=2.0 sits behind 2 rrg-high jobs, ahead of 3 def-low jobs -> rank 3/5!
+    script = tmp_path / "job.sh"
+    script.write_text("#!/bin/bash\n#SBATCH --time=24:00:00\necho hi\n")
+    now = datetime.datetime(2026, 12, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    intel = {
+        "vulcan": CachedClusterIntel(
+            fetched_at=now,
+            online=True,
+            fairshare={"aip-me": AccountFairshare("aip-me", 10000, 50.0, 2.0, "aip")},
+            usable_gpus={"l40s": 4},
+            partition_caps=[
+                PartitionCap("gpubase_bygpu_b1", 3 * 3600, 230, "l40s", 4, 64, 512000),
+                PartitionCap("gpubase_bygpu_b2", 12 * 3600, 215, "l40s", 4, 64, 512000),
+                PartitionCap("gpubase_bygpu_b3", 24 * 3600, 147, "l40s", 4, 64, 512000),
+                PartitionCap("gpubase_bygpu_b5", 7 * 86400, 30, "l40s", 4, 64, 512000),
+            ],
+            competing_queue=buckets,
+            running_turnover=turnover,
+        )
+    }
+    subs = {"vulcan": [_make_sub("vulcan", {"account": "aip-me", "gres": "gpu:l40s:4", "time": "24:00:00"}, script)]}
+    surv, _ = evaluate_and_rank(subs, intel, outcomes_by_cluster={}, now_utc=now)
+    assert surv[0].eligible_nodes == 147
+    assert surv[0].competing_jobs == 5
+    assert surv[0].rank_in_competing == 3  # 2 higher-LevelFS jobs ahead + 1
+    assert surv[0].gpus_free_3h == 12      # 8 from b1 + 4 from b2
+    assert surv[0].running_nodes == 8
+
+
+def test_jobid_rollover_dedup_by_date(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("cluv.cache._get_cache_dir", lambda: tmp_path)
+    d1 = datetime.datetime(2024, 1, 10, 12, 0, tzinfo=datetime.timezone.utc)
+    d2 = datetime.datetime(2026, 8, 10, 12, 0, tzinfo=datetime.timezone.utc)
+    # Same job_id after Narval MaxJobId rollover on different dates -> keep both!
+    record_cluster_outcome(ClusterOutcome("narval", 12345, d1, 100.0))
+    record_cluster_outcome(ClusterOutcome("narval", 12345, d2, 200.0))
+    record_cluster_outcome(ClusterOutcome("narval", 12345, d2, 200.0))  # duplicate same day ignored
+    assert len(get_cluster_outcomes("narval")) == 2
