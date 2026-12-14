@@ -298,7 +298,7 @@ def test_within_cluster_dedup_picks_rrg_over_def(tmp_path: Path):
 def test_advisor_fallback_on_unset_env_or_bad_response(tmp_path: Path, monkeypatch):
     script = tmp_path / "job.sh"
     script.write_text("#!/bin/bash\necho hi\n")
-    subs = {"c1": [_make_sub("c1", {"time": "1:00:00"}, script)]}
+    subs = {"c1": [_make_sub("c1", {"time": "1:00:00", "gpus-per-node": "l40s:1"}, script)]}
     intel = {"c1": _make_intel()}
     survivors, eliminated = evaluate_and_rank(subs, intel, outcomes_by_cluster={})
 
@@ -427,13 +427,72 @@ def test_no_home_on_compute_rejects_home_results_path(tmp_path: Path):
         },
     )
     subs = {
-        "trillium": [_make_sub("trillium", {"time": "1:00:00"}, script)],
-        "vulcan": [_make_sub("vulcan", {"time": "1:00:00"}, script)],
+        "trillium": [_make_sub("trillium", {"time": "1:00:00", "gpus-per-node": "l40s:1"}, script)],
+        "vulcan": [_make_sub("vulcan", {"time": "1:00:00", "gpus-per-node": "l40s:1"}, script)],
     }
     intel = {"trillium": _make_intel(), "vulcan": _make_intel()}
     surv, elim = evaluate_and_rank(subs, intel, cluv_config=cfg, outcomes_by_cluster={})
     assert [s.submission.cluster for s in surv] == ["vulcan"]
     assert any(e.submission.cluster == "trillium" and "$HOME" in (e.eliminated_reason or "") for e in elim)
+
+
+def test_gpu_script_directives_strict_cpu_gpu_accounts_and_gpu_only_cluster_rejection(tmp_path: Path):
+    from cluv.cli.selector import extract_request_summary
+
+    # 1. Script with #SBATCH --gpus-per-node=h200:8 inside header (empty sbatch_args)
+    gpu_script = tmp_path / "h200_8x.sh"
+    gpu_script.write_text("#!/bin/bash\n#SBATCH --nodes=1\n#SBATCH --gpus-per-node=h200:8\n#SBATCH --time=00:10:00\n")
+    req = extract_request_summary(_make_sub("rocky", {"account": "def-me"}, gpu_script))
+    assert req.gpu_model == "h200" and req.gpu_count == 8 and req.nodes == 1
+
+    # 2. Strict _gpu vs _cpu account matching: GPU job MUST match _gpu (never _cpu),
+    #    and cluster with ONLY _cpu account is eliminated for GPU jobs!
+    now = datetime.datetime(2026, 12, 11, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    subs = {
+        "cpu_acct_only": [_make_sub("cpu_acct_only", {"account": "def-me"}, gpu_script)],
+        "has_both_accts": [_make_sub("has_both_accts", {"account": "def-me"}, gpu_script)],
+        "wrong_gpu_count": [_make_sub("wrong_gpu_count", {"account": "def-me"}, gpu_script)],
+    }
+    intel = {
+        "cpu_acct_only": CachedClusterIntel(
+            fetched_at=now, online=True,
+            fairshare={"def-me_cpu": AccountFairshare("def-me_cpu", 1000, 10.0, 5.0, "def")},
+            usable_gpus={"h200": 16},
+            partition_caps=[PartitionCap("gpu_h200", 24 * 3600, 20, "h200", 8, 64, 512000)],
+        ),
+        "has_both_accts": CachedClusterIntel(
+            fetched_at=now, online=True,
+            fairshare={
+                "def-me_cpu": AccountFairshare("def-me_cpu", 1000, 10.0, 99.0, "def"),
+                "def-me_gpu": AccountFairshare("def-me_gpu", 1000, 50.0, 2.5, "def"),
+            },
+            usable_gpus={"h200": 16},
+            partition_caps=[PartitionCap("gpu_h200", 24 * 3600, 20, "h200", 8, 64, 512000)],
+        ),
+        "wrong_gpu_count": CachedClusterIntel(
+            fetched_at=now, online=True,
+            fairshare={"def-me_gpu": AccountFairshare("def-me_gpu", 1000, 10.0, 5.0, "def")},
+            usable_gpus={"h200": 4},
+            partition_caps=[PartitionCap("gpu_h200", 24 * 3600, 20, "h200", 4, 64, 512000)],  # only 4/node, want 8/node!
+        ),
+    }
+    surv, elim = evaluate_and_rank(subs, intel, outcomes_by_cluster={}, now_utc=now)
+    assert [s.submission.cluster for s in surv] == ["has_both_accts"]
+    assert surv[0].fairshare is not None and surv[0].fairshare.account == "def-me_gpu"
+    elim_map = {e.submission.cluster: e.eliminated_reason for e in elim}
+    assert "CPU-only" in (elim_map["cpu_acct_only"] or "")
+    assert "8x h200/node" in (elim_map["wrong_gpu_count"] or "")
+
+    # 3. CPU-only job (0 GPUs) MUST eliminate GPU-only cluster!
+    cpu_script = tmp_path / "cpu.sh"
+    cpu_script.write_text("#!/bin/bash\n#SBATCH --cpus-per-task=2\n#SBATCH --time=00:10:00\n")
+    surv_c, elim_c = evaluate_and_rank(
+        {"gpu_only": [_make_sub("gpu_only", {"account": "def-me"}, cpu_script)]},
+        {"gpu_only": intel["has_both_accts"]},
+        outcomes_by_cluster={}, now_utc=now,
+    )
+    assert surv_c == []
+    assert "GPU-only cluster" in (elim_c[0].eliminated_reason or "")
 
 
 # ---------------------------------------------------------------------------
@@ -719,3 +778,54 @@ def test_jobid_rollover_dedup_by_date(tmp_path: Path, monkeypatch):
     record_cluster_outcome(ClusterOutcome("narval", 12345, d2, 200.0))
     record_cluster_outcome(ClusterOutcome("narval", 12345, d2, 200.0))  # duplicate same day ignored
     assert len(get_cluster_outcomes("narval")) == 2
+
+
+def test_kamil_active_default_share_substitution():
+    from cluv.slurm import apply_waking_default_shares, infer_active_default_shares
+
+    # Cluster has active def-*_gpu accounts with RawShares=10000 and def-*_cpu with RawShares=2500.
+    # Our sleeping def-me_gpu had RawShares=1 and decayed recent usage giving raw LevelFS=0.0002 ->
+    # waking with active_share=10000 gives EXACT post-submission LevelFS = 0.0002 * 10000 = 2.0 (50% used)!
+    all_accts = {
+        "def-other1_gpu": AccountFairshare("def-other1_gpu", 10000, 60.0, 1.67, "def"),
+        "def-other2_gpu": AccountFairshare("def-other2_gpu", 10000, 120.0, 0.83, "def"),
+        "def-other1_cpu": AccountFairshare("def-other1_cpu", 2500, 40.0, 2.5, "def"),
+        "def-me_gpu": AccountFairshare("def-me_gpu", 1, None, 0.0002, "def", sleeping=False, waking_def=True),
+        "def-fresh_cpu": AccountFairshare("def-fresh_cpu", 1, None, 1e4, "def", sleeping=False, waking_def=True),
+    }
+    shares = infer_active_default_shares(all_accts)
+    assert shares == {"_gpu": 10000, "_cpu": 2500}
+
+    own = {"def-me_gpu": all_accts["def-me_gpu"], "def-fresh_cpu": all_accts["def-fresh_cpu"]}
+    woken = apply_waking_default_shares(own, shares)
+    assert woken["def-me_gpu"].raw_shares == 10000
+    assert abs(woken["def-me_gpu"].scaled_levelfs - 2.0) < 1e-4
+    assert abs((woken["def-me_gpu"].percent_use or 0) - 50.0) < 1e-2
+    assert woken["def-me_gpu"].waking_def is True
+    assert woken["def-fresh_cpu"].raw_shares == 2500
+    assert woken["def-fresh_cpu"].scaled_levelfs == 1e4
+
+
+def test_with_comment_and_data_env_builds_valid_sbatch_command(tmp_path: Path, monkeypatch):
+    """Regression test for Karim's crash: get_cluster_job_script_path() argument order."""
+    from cluv.cli import submit as submit_mod
+
+    script = tmp_path / "proj" / "scripts" / "job.sh"
+    (tmp_path / "proj" / "scripts").mkdir(parents=True)
+    script.write_text("#!/bin/bash\necho hi\n")
+    (tmp_path / "proj" / "pyproject.toml").write_text(
+        "[tool.cluv]\nresults_path = \"$SCRATCH/logs/test\"\n\n[tool.cluv.clusters.killarney]\n"
+        "project_dir = \"$SCRATCH/repos/test\"\n"
+        'sbatch_args = { account = "def-test" }\n'
+    )
+    monkeypatch.chdir(tmp_path / "proj")
+    monkeypatch.setattr(submit_mod, "get_cluv_config", lambda: __import__("cluv.config", fromlist=["load_cluv_config"]).load_cluv_config(tmp_path / "proj" / "pyproject.toml"))
+
+    sub = _make_sub("killarney", {"account": "def-test", "time": "1:00:00"}, script)
+    rebuilt = submit_mod._with_comment_and_data_env(
+        sub, comment_tag="dirty-cluv:score=1.0", data_dir_resolved="/scratch/data", intel=None
+    )
+    # Must not raise TypeError and must produce a valid sbatch command with the comment
+    assert "sbatch" in rebuilt.sbatch_command
+    assert "dirty-cluv:score=1.0" in rebuilt.sbatch_command
+    assert "CLUV_DATA_DIR" in rebuilt.sbatch_command

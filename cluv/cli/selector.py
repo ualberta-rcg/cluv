@@ -23,6 +23,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Protocol
 
 from cluv.cache import CachedClusterIntel, ClusterOutcome, Submission, get_cluster_outcomes
@@ -35,7 +36,7 @@ from cluv.config import (
     SelectionConfig,
 )
 from cluv.remote import Remote, run
-from cluv.sbatch_args import SbatchArgs
+from cluv.sbatch_args import SbatchArgs, sbatch_args_from_list
 from cluv.slurm import (
     AccountFairshare,
     TestOnlyResult,
@@ -121,9 +122,37 @@ class ClusterScorer(Protocol):
     ) -> list[CandidateScore]: ...
 
 
+def _sbatch_args_from_script_header(job_script: Path) -> SbatchArgs:
+    """Parse `#SBATCH ...` directives from the header of a job script into SbatchArgs."""
+    if not job_script.exists():
+        return {}
+    tokens: list[str] = []
+    try:
+        for line in job_script.read_text().splitlines():
+            s = line.strip()
+            if s.startswith("#SBATCH"):
+                rest = s[len("#SBATCH") :].strip()
+                # Strip inline shell comments if any
+                if " #" in rest:
+                    rest = rest.split(" #", 1)[0].strip()
+                if rest:
+                    tokens.extend(shlex.split(rest))
+            elif s and not s.startswith("#"):
+                break
+    except OSError:
+        return {}
+    return sbatch_args_from_list(tokens) if tokens else {}
+
+
 def extract_request_summary(sub: Submission) -> JobRequestSummary:
-    """Extract normalized (account, gpu_model, gpu_count, cpus, nodes, mem, walltime)."""
-    args = sub.sbatch_args
+    """Extract normalized (account, gpu_model, gpu_count, cpus, nodes, mem, walltime).
+
+    Merges `#SBATCH` directives from `sub.job_script` underneath `sub.sbatch_args`
+    so resources declared in the job script (e.g. `--gpus-per-node=h200:8`,
+    `--nodes=1`, `--time=00:10:00`) are always respected.
+    """
+    script_args = _sbatch_args_from_script_header(sub.job_script)
+    args: SbatchArgs = {**script_args, **sub.sbatch_args}
     acct_val = args.get("account") or args.get("A")
     acct = str(acct_val).strip() if acct_val else None
 
@@ -142,6 +171,9 @@ def extract_request_summary(sub: Submission) -> JobRequestSummary:
 
     cpus = _int_arg("cpus-per-task", "c", default=1)
     nodes = _int_arg("nodes", "N", default=1)
+    # If requested via --gpus-per-node=<type>:N and nodes > 1, total GPUs = per_node * nodes
+    if gpu_req and gpu_req.flag == "gpus-per-node" and nodes > 1:
+        gpu_count = gpu_req.count * nodes
 
     mem_mb = 0
     mem_raw = args.get("mem")
@@ -206,22 +238,51 @@ def _maint_overlap_reason(
 
 
 def _resolve_fairshare(
-    intel: CachedClusterIntel, account: str | None
-) -> AccountFairshare | None:
+    intel: CachedClusterIntel, account: str | None, is_gpu: bool
+) -> tuple[AccountFairshare | None, str | None]:
+    """Match fairshare strictly respecting `_gpu` vs `_cpu` account suffixes.
+
+    Returns `(fairshare_or_none, mismatch_error_or_none)`.
+    - A GPU job MUST NOT use a `_cpu` account's fairshare (and is eliminated if
+      only `<acct>_cpu` exists on that cluster).
+    - A CPU job MUST NOT use a `_gpu` account's fairshare (and is eliminated if
+      only `<acct>_gpu` exists on that cluster).
+    """
     if not intel.fairshare:
-        return None
-    if account and account in intel.fairshare:
-        return intel.fairshare[account]
+        return None, None
+
+    want_suffix = "_gpu" if is_gpu else "_cpu"
+    wrong_suffix = "_cpu" if is_gpu else "_gpu"
+
     if account:
-        # Match prefix if suffix like _gpu/_cpu differs
-        for k, v in intel.fairshare.items():
-            if k == account or k.startswith(f"{account}_"):
-                return v
-    # If job didn't specify an account, pick the user's healthiest non-sleeping account
-    non_sleep = [v for v in intel.fairshare.values() if not v.sleeping]
-    if non_sleep:
-        return max(non_sleep, key=lambda a: a.scaled_levelfs)
-    return next(iter(intel.fairshare.values()))
+        # 1. Exact resource-typed match first (e.g. def-example_gpu for GPU jobs on split-account clusters)
+        typed_key = f"{account}{want_suffix}"
+        if typed_key in intel.fairshare:
+            return intel.fairshare[typed_key], None
+        # 2. Exact match — reject if the user explicitly passed a wrong-type suffix
+        if account in intel.fairshare:
+            if account.endswith(wrong_suffix):
+                kind = "CPU-only" if wrong_suffix == "_cpu" else "GPU-only"
+                return None, f"account '{account}' is {kind} (cannot run {'GPU' if is_gpu else 'CPU'} job)"
+            return intel.fairshare[account], None
+        # 3. Check if ONLY the opposite resource type exists on this cluster
+        wrong_key = f"{account}{wrong_suffix}"
+        if wrong_key in intel.fairshare:
+            kind = "CPU-only" if wrong_suffix == "_cpu" else "GPU-only"
+            return None, f"account '{account}' is {kind} on this cluster (only '{wrong_key}' found)"
+        return None, None
+
+    # No account specified: filter to accounts compatible with this job type
+    compat = [
+        v for k, v in intel.fairshare.items()
+        if not k.endswith(wrong_suffix) and not v.sleeping
+    ]
+    if compat:
+        return max(compat, key=lambda a: 10.0 if a.waking_def else a.scaled_levelfs), None
+    if any(k.endswith(wrong_suffix) for k in intel.fairshare):
+        kind = "CPU-only" if wrong_suffix == "_cpu" else "GPU-only"
+        return None, f"only {kind} accounts available on this cluster"
+    return next(iter(intel.fairshare.values())), None
 
 
 def _compute_hardware_fit(
@@ -242,7 +303,7 @@ def _compute_hardware_fit(
         )
         return None, usable, 0, 0, set()
 
-    # Pool-matching partitions (all walltime tiers sharing the same physical hardware)
+    # Pool-matching partitions (strict separation: CPU jobs NEVER run on GPU-only partitions!)
     pool_matching = []
     for p in caps:
         if req.gpu_count > 0:
@@ -251,7 +312,7 @@ def _compute_hardware_fit(
             if req.gpu_model and p.gpu_model and p.gpu_model != req.gpu_model:
                 continue
         else:
-            if p.gpus_per_node > 0 and any(c.gpus_per_node == 0 for c in caps):
+            if p.gpus_per_node > 0:
                 continue
         pool_matching.append(p)
 
@@ -270,9 +331,12 @@ def _compute_hardware_fit(
 
     if not matching:
         if req.gpu_count > 0:
-            have = sorted({p.gpu_model for p in caps if p.gpu_model})
-            want = f"{req.gpu_count}x {req.gpu_model or 'gpu'}"
-            return f"no matching GPU hardware (want {want}, has {have or 'none'})", 0, 0, 0, set()
+            have = sorted({f"{p.gpu_model}({p.gpus_per_node}/n)" for p in caps if p.gpu_model})
+            per_node_need = math.ceil(req.gpu_count / max(req.nodes, 1))
+            want = f"{per_node_need}x {req.gpu_model or 'gpu'}/node"
+            return f"no matching GPU hardware (want {want}, has {', '.join(have) if have else 'none'})", 0, 0, 0, set()
+        if not pool_matching and any(p.gpus_per_node > 0 for p in caps):
+            return "GPU-only cluster (no CPU-only partition)", 0, 0, 0, set()
         return f"node resources too small (want {req.cpus} CPU / {req.mem_mb} MB)", 0, 0, 0, set()
 
     if req.walltime_sec is not None:
@@ -468,9 +532,13 @@ def evaluate_and_rank(
                 cluster_eliminated.append(cs)
                 continue
 
-            # Gate 4: fairshare (waking def-* is HIGH priority, NOT eliminated!)
-            fs = _resolve_fairshare(intel, req.account)
+            # Gate 4: fairshare (strict _gpu vs _cpu matching; waking def-* is HIGH priority!)
+            fs, fs_err = _resolve_fairshare(intel, req.account, is_gpu=(req.gpu_count > 0))
             cs.fairshare = fs
+            if fs_err:
+                cs.eliminated_reason = fs_err
+                cluster_eliminated.append(cs)
+                continue
             if fs is not None and fs.sleeping and not fs.waking_def:
                 cs.eliminated_reason = f"account '{fs.account}' has no allocation (RawShares={fs.raw_shares})"
                 cluster_eliminated.append(cs)
@@ -510,12 +578,15 @@ def evaluate_and_rank(
                     cs.soft_reason = f"whole-node cluster (job uses only {fill:.0f}% of a node)"
                 cs.reasons.append(f"whole-node ({fill:.0f}% fill)")
 
-            # Effective LevelFS: waking def-* jumps to top default priority (0% recent usage)
+            # Effective LevelFS: for waking def-*, intel.py has already substituted the
+            # cluster's active default share into `scaled_levelfs` (fall back to 10.0 only
+            # when no active def-* share was observable on the cluster).
             if fs is None:
                 eff_lfs = 1.0
             elif fs.waking_def:
-                eff_lfs = 10.0
-                cs.reasons.append("waking def (0% used)")
+                eff_lfs = fs.scaled_levelfs if fs.raw_shares > 1 else max(fs.scaled_levelfs, 10.0)
+                pct_s = f"{fs.percent_use:.0f}% used" if fs.percent_use is not None else "0% used"
+                cs.reasons.append(f"waking def (est LevelFS={eff_lfs:.1f}, {pct_s})")
             else:
                 eff_lfs = fs.scaled_levelfs
                 if eff_lfs < cfg.min_levelfs_soft_floor:

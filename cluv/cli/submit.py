@@ -182,7 +182,7 @@ def _render_decision_table(
         tag = "[bold green]★ WINNER[/bold green]" if i == chosen_idx else f"[cyan]#{i + 1}[/cyan]"
         acct = cs.fairshare.account if cs.fairshare else (cs.request.account or "-")
         if cs.fairshare and cs.fairshare.waking_def:
-            lfs = "[cyan]wake(0%)[/cyan]"
+            lfs = f"[cyan]~{cs.fairshare.scaled_levelfs:.1f}[/cyan]" if cs.fairshare.raw_shares > 1 else "[cyan]wake(0%)[/cyan]"
         elif cs.fairshare:
             lfs = f"{cs.fairshare.scaled_levelfs:.2f}"
         else:
@@ -268,9 +268,7 @@ def _with_comment_and_data_env(
         env_vars["CLUV_DATA_DIR"] = data_dir_resolved
 
     cluster_script = get_cluster_job_script_path(
-        submission.cluster,
-        local_job_script_path=submission.job_script,
-        cluster_config=cluster_cfg,
+        submission.job_script, submission.cluster, cluster_cfg
     )
     new_cmd = get_sbatch_command(
         job_script=cluster_script,

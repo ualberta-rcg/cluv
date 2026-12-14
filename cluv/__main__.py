@@ -150,6 +150,29 @@ def main(argv: list[str] | None = None) -> None:
                 else:
                     remaining_sbatch_args.append(arg)
             args_dict["sbatch_args"] = remaining_sbatch_args
+
+        # Rescue a positional job_script that landed in `sbatch_args` REMAINDER
+        # when cluv flags appeared between `<cluster>` and `<job.sh>`, e.g.:
+        # `dirty-cluv submit best --dry-run --advisor scripts/h200_8x.sh`
+        if args_dict["job_script"] is None and args_dict["sbatch_args"]:
+            rescued_script: Path | None = None
+            new_sbatch: list[str] = []
+            prev_takes_val = False
+            for tok in args_dict["sbatch_args"]:
+                if (
+                    rescued_script is None
+                    and not prev_takes_val
+                    and not tok.startswith("-")
+                    and (Path(tok).is_file() or tok.endswith(".sh"))
+                ):
+                    rescued_script = Path(tok)
+                    continue
+                prev_takes_val = tok.startswith("-") and "=" not in tok and len(tok) == 2
+                new_sbatch.append(tok)
+            if rescued_script is not None:
+                args_dict["job_script"] = rescued_script
+                args_dict["sbatch_args"] = new_sbatch
+
         args_dict["program_args"] = submit_program_args
 
     if subcommand == "status" and quiet:

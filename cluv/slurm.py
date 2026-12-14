@@ -823,6 +823,72 @@ def _quantize_levelfs(val: float) -> float:
     return _LEVELFS_BINS[-1]
 
 
+def _account_resource_suffix(account: str) -> str:
+    """Return '_gpu', '_cpu', or '' for an account name."""
+    a = account.strip().lower()
+    if a.endswith("_gpu"):
+        return "_gpu"
+    if a.endswith("_cpu"):
+        return "_cpu"
+    return ""
+
+
+def infer_active_default_shares(
+    all_accounts: dict[str, AccountFairshare],
+) -> dict[str, int]:
+    """Find the active `RawShares` of non-sleeping `def-*` accounts per suffix ('_gpu', '_cpu', '').
+
+    Per Alliance scheduling policy: a sleeping `def-*` account (`RawShares == 1`)
+    is immediately assigned the active default share upon job submission, scaling
+    its `LevelFS` proportionally (`levelfs * active_def_share`).
+    """
+    by_suffix: dict[str, list[int]] = defaultdict(list)
+    for acct, fs in all_accounts.items():
+        if fs.account_class == "def" and fs.raw_shares > 1:
+            by_suffix[_account_resource_suffix(acct)].append(fs.raw_shares)
+    out: dict[str, int] = {}
+    for suf, vals in by_suffix.items():
+        vals.sort()
+        out[suf] = vals[len(vals) // 2]  # median active default share
+    return out
+
+
+def apply_waking_default_shares(
+    fairshare: dict[str, AccountFairshare],
+    active_def_shares: dict[str, int],
+) -> dict[str, AccountFairshare]:
+    """Recompute `scaled_levelfs`, `percent_use`, and `raw_shares` for waking `def-*` accounts.
+
+    Uses the active default share for the same resource suffix (`_gpu` / `_cpu` / `''`):
+      - `sshare2` computes `scaled_levelfs = raw_shares / recent_usage` (with `raw_shares == 1`
+        while sleeping), so waking with `active_share` multiplies `scaled_levelfs` by
+        `active_share` and yields `percent_use = 100 / woken_levelfs`.
+    """
+    if not active_def_shares:
+        return fairshare
+    updated: dict[str, AccountFairshare] = {}
+    for acct, fs in fairshare.items():
+        if fs.waking_def:
+            suf = _account_resource_suffix(acct)
+            active_share = active_def_shares.get(suf) or active_def_shares.get("")
+            if active_share and active_share > 1:
+                base_lfs = fs.scaled_levelfs if fs.scaled_levelfs > 0 else 1e4
+                woken_lfs = min(base_lfs * active_share, 1e4)
+                woken_pct = (100.0 / woken_lfs) if woken_lfs > 0 else None
+                updated[acct] = AccountFairshare(
+                    account=fs.account,
+                    raw_shares=active_share,
+                    percent_use=round(woken_pct, 2) if woken_pct is not None else None,
+                    scaled_levelfs=woken_lfs,
+                    account_class=fs.account_class,
+                    sleeping=False,
+                    waking_def=True,
+                )
+                continue
+        updated[acct] = fs
+    return updated
+
+
 def parse_competing_queue(
     squeue_pd_output: str,
     account_levelfs: dict[str, AccountFairshare],
@@ -843,7 +909,7 @@ def parse_competing_queue(
         fs = account_levelfs.get(acct)
         if fs is None:
             lfs = 1.0
-        elif fs.waking_def:
+        elif fs.waking_def and fs.raw_shares <= 1:
             lfs = 10.0
         else:
             lfs = fs.scaled_levelfs

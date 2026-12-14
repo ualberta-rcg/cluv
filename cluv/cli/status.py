@@ -462,7 +462,11 @@ def _build_cluster_table(
                 if info.raw_shares <= 0:
                     lines.append(Text(f"{acct}: no shares", style="dim red"))
                 elif info.waking_def:
-                    lines.append(Text(f"{acct}: waking (0% used)", style="cyan"))
+                    if info.raw_shares > 1:
+                        pct = f" ({info.percent_use:.0f}%)" if info.percent_use is not None else ""
+                        lines.append(Text(f"{acct}: ~{info.scaled_levelfs:.2f}{pct} [waking]", style="cyan"))
+                    else:
+                        lines.append(Text(f"{acct}: waking (0% used)", style="cyan"))
                 elif info.sleeping:
                     lines.append(Text(f"{acct}: no alloc", style="dim red"))
                 else:

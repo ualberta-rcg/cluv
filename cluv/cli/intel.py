@@ -30,6 +30,8 @@ from cluv.cache import (
 )
 from cluv.remote import Remote, run
 from cluv.slurm import (
+    apply_waking_default_shares,
+    infer_active_default_shares,
     parse_competing_queue,
     parse_disk_quota,
     parse_diskusage_report,
@@ -81,13 +83,17 @@ def parse_intel_bundle(raw: str, fetched_at: datetime | None = None) -> CachedCl
         squeue_r_out,
     ) = parts[:10]
 
-    # Own accounts' fairshare (prefer sshare2's Scaled_LevelFS; fall back to sshare -l)
+    # Own accounts' fairshare (prefer sshare2's Scaled_LevelFS; fall back to sshare -l).
+    # For sleeping def-* accounts (RawShares == 1), substitute the active default account share
+    # observed on this cluster so Scaled_LevelFS reflects true post-submission priority!
     own_fs = parse_sshare2(sshare2_out)
     all_acct_fs = parse_sshare_fallback(sshare_all_out)
-    fairshare = own_fs if own_fs else all_acct_fs
+    active_def_shares = infer_active_default_shares(all_acct_fs or own_fs)
+    fairshare = apply_waking_default_shares(own_fs if own_fs else all_acct_fs, active_def_shares)
 
     # Build PII-free competing queue buckets in memory, then discard all_acct_fs!
-    competing_queue = parse_competing_queue(squeue_pd_out, all_acct_fs or own_fs)
+    all_acct_woken = apply_waking_default_shares(all_acct_fs or own_fs, active_def_shares)
+    competing_queue = parse_competing_queue(squeue_pd_out, all_acct_woken)
     running_turnover = parse_running_turnover(squeue_r_out)
 
     usable_gpus = parse_usable_gpus(usable_out)
