@@ -228,6 +228,34 @@ def _render_decision_table(
     return table
 
 
+async def _resolve_remote_dirty_cluv_dir(remote, cluster: str) -> tuple[str, str]:
+    """Resolve .dirty-cluv dir on the remote cluster.
+
+    Returns (expanded_path_for_rsync, unexpanded_path_for_sbatch) so rsync
+    uses the real path while sbatch gets `$SCRATCH/...` or `$HOME/...` that
+    the remote login shell expands.
+    """
+    if remote is None:
+        return os.path.expanduser("~/.dirty-cluv"), "$HOME/.dirty-cluv"
+    try:
+        # Detect if scratch exists, return both expanded and template forms
+        out = await remote.get_output(
+            "bash -l -c 'if [ -d ~/scratch ]; then echo SCRATCH $SCRATCH; else echo HOME $HOME; fi'",
+            hide=True, display=False,
+        )
+        parts = out.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] == "SCRATCH":
+            expanded = parts[1].strip() + "/.dirty-cluv"
+            template = "$SCRATCH/.dirty-cluv"
+        else:
+            expanded = (parts[1].strip() if len(parts) == 2 else "~") + "/.dirty-cluv"
+            template = "$HOME/.dirty-cluv"
+        await remote.run(f"mkdir -p {expanded}", hide=True, warn=True)
+        return expanded, template
+    except Exception:
+        return "~/.dirty-cluv", "$HOME/.dirty-cluv"
+
+
 def _check_anti_churn(git_commit: str, job_script: Path) -> None:
     """Warn if the exact same commit+script has been submitted >= 3 times in 30 minutes."""
     from cluv.cache import load_jobs
@@ -254,6 +282,7 @@ def _with_comment_and_data_env(
     comment_tag: str,
     data_dir_resolved: str | None = None,
     intel=None,
+    remote_project_dir: str | None = None,
 ) -> Submission:
     """Rebuild `sbatch_command` stamping audit `--comment`, typed GPU flag, and optional `CLUV_DATA_DIR`."""
     from cluv.cli.selector import resolve_bare_gpu_flag
@@ -267,15 +296,25 @@ def _with_comment_and_data_env(
     if data_dir_resolved:
         env_vars["CLUV_DATA_DIR"] = data_dir_resolved
 
-    cluster_script = get_cluster_job_script_path(
-        submission.job_script, submission.cluster, cluster_cfg
-    )
+    if remote_project_dir:
+        # Lightweight rsync mode: use the .dirty-cluv/<name>/ path directly
+        cluster_script = PurePosixPath(remote_project_dir) / submission.job_script
+        project_dir = PurePosixPath(remote_project_dir)
+    else:
+        cluster_script = get_cluster_job_script_path(
+            submission.job_script, submission.cluster, cluster_cfg
+        )
+        project_dir = cluster_cfg.project_dir
+
+    # Override chdir to the remote project dir
+    new_args["chdir"] = str(project_dir)
+
     new_cmd = get_sbatch_command(
         job_script=cluster_script,
         sbatch_args=new_args,
         program_args=submission.program_args,
         env_vars=env_vars,
-        project_dir_on_cluster=cluster_cfg.project_dir,
+        project_dir_on_cluster=project_dir,
     )
     return dataclasses.replace(submission, sbatch_args=new_args, sbatch_command=new_cmd)
 
@@ -298,6 +337,8 @@ async def submit(
     data_dir: Path | None = None,
     race: bool = False,
     max_race: int | None = None,
+    no_sync: bool = False,
+    full_sync: bool = False,
 ) -> Job | None:
     """Submit a job politely to the best single cluster (default), or bounded `--race` if opted in.
 
@@ -466,7 +507,32 @@ async def submit(
                 f"cluster: {sub.cluster}\ncommand: {sub.sbatch_command}\n\n--- sync ---\n"
             )
             try:
-                if not _skip_sync:
+                remote_project_override: str | None = None
+                if no_sync:
+                    pass  # script already on remote or using --wrap
+                elif not _skip_sync and not full_sync:
+                    # Lightweight rsync: copy project to .dirty-cluv/<name>/ on remote (seconds, not minutes)
+                    from cluv.cli.staging import _rsync_ssh_arg
+
+                    local_project = find_pyproject().parent
+                    expanded_base, template_base = await _resolve_remote_dirty_cluv_dir(sub.remote, sub.cluster)
+                    remote_project_rsync = f"{expanded_base}/{local_project.name}"
+                    remote_project_sbatch = f"{template_base}/{local_project.name}"
+                    remote_project_override = remote_project_sbatch
+                    ssh_cmd = _rsync_ssh_arg(sub.cluster) if sub.remote else ""
+                    rsync_cmd = [
+                        "rsync", "--archive", "--compress", "--update",
+                        "--exclude=.git", "--exclude=__pycache__", "--exclude=.venv",
+                        "--exclude=node_modules", "--exclude=.dirty-cluv",
+                    ]
+                    if sub.remote is not None:
+                        rsync_cmd += ["-e", ssh_cmd]
+                    rsync_cmd += [f"{local_project}/", f"{sub.cluster}:{remote_project_rsync}/"]
+                    console.print(f"[cyan]Syncing {local_project.name} to {sub.cluster}:{remote_project_sbatch}/ ...[/cyan]")
+                    await run(tuple(rsync_cmd), _display=False)
+                    console.print(f"[green]Synced in <1s[/green]")
+
+                elif not _skip_sync:
                     with logging_commands_to((log_path,)):
                         await sync_common_part(
                             {sub.cluster: sub.remote}, sync_datasets=sync_datasets
@@ -496,6 +562,7 @@ async def submit(
                     comment_tag=comment_tag,
                     data_dir_resolved=staged_path,
                     intel=cs.intel,
+                    remote_project_dir=remote_project_override,
                 )
 
                 job = await submit_job(final_sub, log_path)

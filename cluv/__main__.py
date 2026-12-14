@@ -310,6 +310,11 @@ def add_submit_args(subparsers: Subparsers):
         help="Canonical data dir on home_cluster; diff-rsynced to remote winner only if needed.",
     )
     submit_parser.add_argument(
+        "--full-sync",
+        action="store_true",
+        help="Use full upstream sync (git clone + uv sync) instead of lightweight rsync to .dirty-cluv/",
+    )
+    submit_parser.add_argument(
         "--race",
         action="store_true",
         help="(Legacy, disabled by default) Race up to --max-race clusters and cancel losers.",
