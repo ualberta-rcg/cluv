@@ -147,11 +147,13 @@ requeue = true
 # sbatch_args = [{ account = "rrg-yourpi-ad" }, { account = "def-yourpi" }]
 
 [tool.cluv.clusters.mila]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.mila.quebec/technical_reference/clusters/mila/"
 # Overrides specific to the Mila cluster.
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 
 [tool.cluv.clusters.tamia]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/TamIA"
 
 [tool.cluv.clusters.killarney]
@@ -162,18 +164,22 @@ cluster_link = "https://docs.alliancecan.ca/wiki/Killarney"
 project_dir = "$SCRATCH/repos/cluv"
 
 [tool.cluv.clusters.vulcan]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/Vulcan"
 
 [tool.cluv.clusters.rorqual]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/Rorqual"
 sbatch_args = { account = "rrg-bengioy-ad" }
 
 [tool.cluv.clusters.fir]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/Fir"
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 sbatch_args = { account = "rrg-bengioy-ad" }
 
 [tool.cluv.clusters.nibi]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/Nibi"
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 sbatch_args = { account = "rrg-bengioy-ad" }
@@ -192,5 +198,6 @@ sbatch_args = { account = "rrg-bengioy-ad" }
 project_dir = "$SCRATCH/repos/cluv"
 
 [tool.cluv.clusters.narval]
+project_dir = "$SCRATCH/repos/cluv"
 cluster_link = "https://docs.alliancecan.ca/wiki/Narval"
 sbatch_args = { account = "def-bengioy" }  # Mila doesn't have an allocation on Narval anymore.
